@@ -1,5 +1,5 @@
 #define MyAppName "Derroche"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppPublisher "Answet"
 #define MyAppURL "https://github.com/answet/derroche"
 #define MyAppExeName "derroche.exe"

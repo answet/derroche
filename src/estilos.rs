@@ -25,13 +25,13 @@ pub const FONDO_GASTOS: Color =
     Color::from_rgb8(67, 76, 94);
 
 pub const FONDO_TABLA_GASTOS: Color =
-    Color::from_rgb8(216, 222, 233);
+    Color::from_rgb8(59, 66, 82);
 
 pub const BORDE_TABLA_GASTOS: Color =
     Color::from_rgb8(129, 161, 193);
 
 pub const GASTOS_TEXTO_TABLA: Color =
-    Color::from_rgb8(46, 52, 64);
+    Color::from_rgb8(229, 233, 240);
 
 pub const GASTOS_TEXTO_CABEZA_TABLA: Color =
     Color::from_rgb8(46, 52, 64);
