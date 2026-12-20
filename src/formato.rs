@@ -27,6 +27,14 @@ pub fn nombre_mes(numero: u32) -> Option<&'static str> {
         .and_then(|indice| MESES.get(indice as usize).copied())
 }
 
+pub fn periodo_anterior(mes: u32, anio: i32) -> (u32, i32) {
+    if mes <= 1 { (12, anio - 1) } else { (mes - 1, anio) }
+}
+
+pub fn periodo_siguiente(mes: u32, anio: i32) -> (u32, i32) {
+    if mes >= 12 { (1, anio + 1) } else { (mes + 1, anio) }
+}
+
 pub fn anios_alrededor(anio: i32) -> Vec<i32> {
     ((anio - 5)..=(anio + 5)).collect()
 }

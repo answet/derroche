@@ -1,12 +1,13 @@
 use iced::{
     Alignment, Background, Border, Color, Element, Length, border,
-    widget::{button, column, container, pick_list, row, scrollable, stack, text, text_input, tooltip, Space},
+    widget::{button, column, container, row, scrollable, stack, text, text_input, tooltip, Space},
 };
 
 use crate::estilos;
+use super::componentes;
 use crate::formato::{
-    MESES, anios_alrededor, formatear_monto, formatear_monto_corto, formatear_participacion,
-    formatear_variacion, nombre_mes, numero_mes,
+    formatear_monto, formatear_monto_corto, formatear_participacion,
+    formatear_variacion, nombre_mes, numero_mes, periodo_anterior, periodo_siguiente,
 };
 use crate::models::{GastoDetalle, GastoPorCategoria, GastoPorPersona, IngresoMensual, TotalMensual};
 use super::gastos::{monto_editable, parsear_monto};
@@ -86,56 +87,33 @@ pub fn update(estado: &mut Estado, mensaje: Message) {
     }
 }
 
-fn periodo_anterior(mes: u32, anio: i32) -> (u32, i32) {
-    if mes <= 1 { (12, anio - 1) } else { (mes - 1, anio) }
-}
-
-fn periodo_siguiente(mes: u32, anio: i32) -> (u32, i32) {
-    if mes >= 12 { (1, anio + 1) } else { (mes + 1, anio) }
-}
-
-fn estilo_selector(_theme: &iced::Theme, _status: pick_list::Status) -> pick_list::Style {
-    pick_list::Style {
-        text_color: estilos::GASTOS_TEXTO_MES,
-        background: Background::Color(Color::TRANSPARENT),
-        border: Border::default(),
-        placeholder_color: estilos::GASTOS_TEXTO_MES,
-        handle_color: estilos::GASTOS_TEXTO_MES,
-    }
-}
-
-fn boton_periodo(simbolo: &str, mensaje: Message) -> button::Button<'_, Message> {
-    button(text(simbolo).size(26)).padding([0, 12]).on_press(mensaje)
-        .style(|_theme, status| button::Style {
-            background: matches!(status, button::Status::Hovered | button::Status::Pressed)
-                .then_some(Background::Color(estilos::ANALISIS_TARJETA)),
-            text_color: estilos::GASTOS_TEXTO_MES,
-            border: Border { radius: 6.0.into(), ..Border::default() },
-            ..Default::default()
-        })
-}
-
 pub fn view(estado: &Estado) -> Element<'_, Message> {
-    let selector_periodo = row![
-        boton_periodo("‹", Message::MesAnterior),
-        pick_list(MESES, nombre_mes(estado.mes), |mes| Message::MesSeleccionado(mes.to_string()))
-            .width(Length::Fixed(165.0)).text_size(24)
-            .style(estilo_selector).menu_style(estilos::estilo_menu_selector),
-        pick_list(anios_alrededor(estado.anio), Some(estado.anio), Message::AnioSeleccionado)
-            .width(Length::Fixed(110.0)).text_size(24)
-            .style(estilo_selector).menu_style(estilos::estilo_menu_selector),
-        boton_periodo("›", Message::MesSiguiente),
-    ].spacing(6).align_y(Alignment::Center);
+    let nombre = nombre_mes(estado.mes).unwrap_or("").to_lowercase();
+
+    let encabezado = row![
+        column![
+            texto_principal("Análisis", 26).font(estilos::negrita()),
+            texto_secundario(format!("Cómo gastaste en {nombre} y a lo largo de {}.", estado.anio), 14),
+        ]
+        .spacing(4),
+        Space::new().width(Length::Fill),
+        componentes::selector_periodo(
+            estado.mes,
+            estado.anio,
+            Message::MesSeleccionado,
+            Message::AnioSeleccionado,
+            Message::MesAnterior,
+            Message::MesSiguiente,
+        ),
+    ]
+    .align_y(Alignment::Center);
 
     // Los datos en memoria pueden ser de otro mes, por lo que no se muestran junto al error.
     if let Some(error) = &estado.error {
-        return container(column![
-            container(selector_periodo).width(Length::Fill).center_x(Length::Fill),
+        return fondo(column![
+            encabezado,
             text(format!("No se pudo cargar el análisis: {error}")).color(estilos::TEXTO_ERROR),
-        ].spacing(18))
-            .width(Length::Fill).height(Length::Fill).padding(32)
-            .style(|_theme| container::Style { background: Some(Background::Color(estilos::FONDO_ANALISIS)), ..Default::default() })
-            .into();
+        ].spacing(20).into());
     }
 
     let (mes_anterior, anio_anterior) = periodo_anterior(estado.mes, estado.anio);
@@ -145,25 +123,38 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
     }
 
     let cambio_mensual = match estado.diferencia_mes {
-        Some(diferencia) => column![
-            texto_principal(formatear_variacion(diferencia), 25),
-            texto_secundario(format!("vs. {} en {nombre_anterior}", formatear_monto(estado.total_mes_anterior)), 14),
-        ],
+        Some(diferencia) => {
+            // Gastar menos que el mes anterior es la buena noticia.
+            let (flecha, color) = if diferencia > 0.0 {
+                ("↑ ", estilos::ANALISIS_EXCEDENTE)
+            } else if diferencia < 0.0 {
+                ("↓ ", estilos::VERDE)
+            } else {
+                ("", estilos::ANALISIS_TEXTO_PRINCIPAL)
+            };
+
+            column![
+                texto_principal(format!("{flecha}{}", formatear_variacion(diferencia)), 26)
+                    .font(estilos::negrita())
+                    .color(color),
+                texto_secundario(format!("vs. {} en {nombre_anterior}", formatear_monto(estado.total_mes_anterior)), 13),
+            ]
+        }
         None => column![
-            texto_principal("Sin datos previos", 25),
-            texto_secundario(format!("No hay gastos en {nombre_anterior}"), 14),
+            texto_principal("Sin datos previos", 26).font(estilos::negrita()),
+            texto_secundario(format!("No hay gastos en {nombre_anterior}"), 13),
         ],
-    }.spacing(5);
+    }.spacing(6);
 
     let mayor_gasto = match &estado.mayor_gasto {
         Some(gasto) => column![
-            texto_principal(formatear_monto(gasto.monto), 25),
-            texto_secundario(&gasto.descripcion, 14),
-        ].spacing(5),
+            texto_principal(formatear_monto(gasto.monto), 26).font(estilos::negrita()),
+            texto_secundario(format!("{} · {}", gasto.descripcion, gasto.categoria), 13),
+        ].spacing(6),
         None => column![
-            texto_principal("Sin gastos", 25),
-            texto_secundario("Todavía no hay movimientos", 14),
-        ].spacing(5),
+            texto_principal("Sin gastos", 26).font(estilos::negrita()),
+            texto_secundario("Todavía no hay movimientos", 13),
+        ].spacing(6),
     };
 
     let resumen = row![
@@ -173,25 +164,13 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
         tarjeta_resumen("CAMBIO MENSUAL", cambio_mensual.into()),
     ].spacing(16).width(Length::Fill);
 
-    let subtitulo_evolucion = if ingresos_del_anio(&estado.ingresos, estado.anio).iter().any(Option::is_some) {
-        "Azul: mes seleccionado. Línea blanca: ingreso. Rojo: gasto que lo supera."
-    } else {
-        "El mes seleccionado se destaca en azul."
-    };
-
-    let cabecera = column![
-        container(selector_periodo).width(Length::Fill).center_x(Length::Fill),
-        resumen,
-    ].spacing(18);
-
     let titulo_categorias = match estado.gastos_por_categoria.len() {
         0 => "Por categoría".to_string(),
         cantidad => format!("Por categoría ({cantidad})"),
     };
 
     let contenido = row![
-        panel("Evolución anual", subtitulo_evolucion, grafico_evolucion(estado))
-            .width(Length::FillPortion(3)),
+        panel_evolucion(estado).width(Length::FillPortion(3)),
         column![
             panel(titulo_categorias, "Cómo se distribuyó el total del mes.", grafico_categorias(estado))
                 .height(Length::FillPortion(3)),
@@ -200,8 +179,12 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
         ].spacing(16).width(Length::FillPortion(2)),
     ].spacing(16).height(Length::Fill);
 
-    container(column![cabecera, contenido].spacing(26))
-        .width(Length::Fill).height(Length::Fill).padding(32)
+    fondo(column![encabezado, resumen, contenido].spacing(20).into())
+}
+
+fn fondo(contenido: Element<'_, Message>) -> Element<'_, Message> {
+    container(contenido)
+        .width(Length::Fill).height(Length::Fill).padding(24)
         .style(|_theme| container::Style { background: Some(Background::Color(estilos::FONDO_ANALISIS)), ..Default::default() })
         .into()
 }
@@ -214,21 +197,37 @@ fn texto_secundario<'a>(contenido: impl iced::widget::text::IntoFragment<'a>, ta
     text(contenido).size(tamano).color(estilos::ANALISIS_TEXTO_SECUNDARIO)
 }
 
+fn barra_progreso<'a>(porcion: u16, color: Color, alto: f32) -> Element<'a, Message> {
+    let mut barra = row![container(text("")).width(Length::FillPortion(porcion)).height(Length::Fixed(alto))
+        .style(move |_theme| container::Style { background: Some(Background::Color(color)), border: Border { radius: (alto / 2.0).into(), ..Border::default() }, ..Default::default() })];
+    if porcion < PORCIONES_BARRA {
+        barra = barra.push(Space::new().width(Length::FillPortion(PORCIONES_BARRA - porcion)));
+    }
+    container(barra)
+        .height(Length::Fixed(alto)).width(Length::Fill)
+        .style(move |_theme| container::Style { background: Some(Background::Color(estilos::ANALISIS_BARRA_FONDO)), border: Border { radius: (alto / 2.0).into(), ..Border::default() }, ..Default::default() })
+        .into()
+}
+
 fn total_del_mes(estado: &Estado) -> Element<'_, Message> {
-    let total = texto_principal(formatear_monto(estado.total_mes), 25);
-    let detalle = match ingreso_vigente(&estado.ingresos, estado.mes, estado.anio) {
-        None => texto_secundario("Sin ingreso cargado", 14),
+    let total = texto_principal(formatear_monto(estado.total_mes), 26).font(estilos::negrita());
+    match ingreso_vigente(&estado.ingresos, estado.mes, estado.anio).filter(|ingreso| ingreso.monto > 0.0) {
+        None => column![total, texto_secundario("Sin ingreso cargado", 13)].spacing(6).into(),
         Some(ingreso) => {
             let disponible = ingreso.monto - estado.total_mes;
-            if disponible < 0.0 {
-                texto_secundario(format!("{} sobre tu ingreso", formatear_monto(-disponible)), 14)
+            let (detalle, color) = if disponible < 0.0 {
+                (format!("{} sobre tu ingreso", formatear_monto(-disponible)), estilos::ANALISIS_EXCEDENTE)
             } else {
-                texto_secundario(format!("Quedan {} ({} usado)",
-                    formatear_monto(disponible), formatear_participacion(estado.total_mes, ingreso.monto)), 14)
-            }
+                (format!("Quedan {} ({} usado)",
+                    formatear_monto(disponible), formatear_participacion(estado.total_mes, ingreso.monto)), estilos::ANALISIS_ACENTO)
+            };
+            column![
+                total,
+                texto_secundario(detalle, 13),
+                barra_progreso(porcion_barra(estado.total_mes.min(ingreso.monto), ingreso.monto), color, 6.0),
+            ].spacing(6).into()
         }
-    };
-    column![total, detalle].spacing(5).into()
+    }
 }
 
 fn campo_ingreso(estado: &Estado) -> Element<'_, Message> {
@@ -237,38 +236,105 @@ fn campo_ingreso(estado: &Estado) -> Element<'_, Message> {
     let campo = row![
         text_input(&sugerencia, &estado.ingreso)
             .on_input(Message::IngresoCambiado).on_submit(Message::GuardarIngreso)
-            .size(16).padding([5, 8]),
-        button(text("Guardar").size(14)).padding([6, 10]).on_press(Message::GuardarIngreso)
-            .style(estilos::estilo_boton_configuracion_agregar),
+            .size(16).padding([6, 10]).style(estilos::estilo_campo),
+        button(text("Guardar").size(14).font(estilos::negrita())).padding([7, 12]).on_press(Message::GuardarIngreso)
+            .style(estilos::estilo_boton_azul),
     ].spacing(8).align_y(Alignment::Center);
 
     let detalle = match (&estado.error_ingreso, vigente) {
-        (Some(error), _) => text(error).size(14).color(estilos::TEXTO_ERROR),
-        (None, None) => texto_secundario("Regirá desde este mes", 14),
+        (Some(error), _) => text(error).size(13).color(estilos::TEXTO_ERROR),
+        (None, None) => texto_secundario("Regirá desde este mes", 13),
         (None, Some(ingreso)) if (ingreso.mes, ingreso.anio) == (estado.mes, estado.anio) =>
-            texto_secundario("Rige desde este mes", 14),
+            texto_secundario("Rige desde este mes", 13),
         (None, Some(ingreso)) => texto_secundario(format!("Rige desde {} de {}",
-            nombre_mes(ingreso.mes).unwrap_or("").to_lowercase(), ingreso.anio), 14),
+            nombre_mes(ingreso.mes).unwrap_or("").to_lowercase(), ingreso.anio), 13),
     };
-    column![campo, detalle].spacing(5).into()
+    column![campo, detalle].spacing(6).into()
 }
 
 fn tarjeta_resumen<'a>(titulo: &'a str, detalle: Element<'a, Message>) -> Element<'a, Message> {
-    container(column![texto_secundario(titulo, 12), detalle].spacing(9))
-        .width(Length::FillPortion(1)).padding(18).style(estilo_tarjeta).into()
+    container(column![texto_secundario(titulo, 12).font(estilos::negrita()), detalle].spacing(10))
+        .width(Length::FillPortion(1)).padding(18).style(estilos::estilo_tarjeta).into()
+}
+
+fn encabezado_panel<'a>(titulo: impl iced::widget::text::IntoFragment<'a>, subtitulo: impl iced::widget::text::IntoFragment<'a>) -> iced::widget::Column<'a, Message> {
+    column![texto_principal(titulo, 18).font(estilos::negrita()), texto_secundario(subtitulo, 12)].spacing(4)
 }
 
 fn panel<'a>(titulo: impl iced::widget::text::IntoFragment<'a>, subtitulo: &'a str, contenido: Element<'a, Message>) -> iced::widget::Container<'a, Message> {
-    container(column![texto_principal(titulo, 20), texto_secundario(subtitulo, 13), contenido].spacing(7))
-        .width(Length::Fill).height(Length::Fill).padding(20).style(estilo_tarjeta)
+    container(column![encabezado_panel(titulo, subtitulo), contenido].spacing(8))
+        .width(Length::Fill).height(Length::Fill).padding(20).style(estilos::estilo_tarjeta)
 }
 
-fn estilo_tarjeta(_theme: &iced::Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(estilos::ANALISIS_TARJETA)),
-        border: Border { color: estilos::ANALISIS_BORDE, width: 1.0, radius: 12.0.into() },
-        ..Default::default()
+fn item_leyenda<'a>(muestra: Element<'a, Message>, nombre: &'a str) -> Element<'a, Message> {
+    row![muestra, texto_secundario(nombre, 12)].spacing(6).align_y(Alignment::Center).into()
+}
+
+fn muestra_color<'a>(color: Color, ancho: f32, alto: f32) -> Element<'a, Message> {
+    container(Space::new()).width(Length::Fixed(ancho)).height(Length::Fixed(alto))
+        .style(move |_theme| container::Style { background: Some(Background::Color(color)), border: Border { radius: 2.0.into(), ..Border::default() }, ..Default::default() })
+        .into()
+}
+
+fn panel_evolucion(estado: &Estado) -> iced::widget::Container<'_, Message> {
+    let valores = totales_del_anio(&estado.totales_mensuales, estado.anio);
+    let ingresos = ingresos_del_anio(&estado.ingresos, estado.anio);
+    let con_ingreso = ingresos.iter().any(Option::is_some);
+
+    let subtitulo = if con_ingreso {
+        format!("Gastos de cada mes de {} frente a tu ingreso.", estado.anio)
+    } else {
+        format!("Gastos de cada mes de {}.", estado.anio)
+    };
+
+    let mut leyenda = row![item_leyenda(muestra_color(estilos::ANALISIS_ACENTO, 10.0, 10.0), "Mes elegido")]
+        .spacing(16).align_y(Alignment::Center);
+    if con_ingreso {
+        leyenda = leyenda
+            .push(item_leyenda(muestra_color(estilos::ANALISIS_INGRESO, 16.0, 2.0), "Ingreso"))
+            .push(item_leyenda(muestra_color(estilos::ANALISIS_EXCEDENTE, 10.0, 10.0), "Excedente"));
     }
+
+    let gastado: f64 = valores.iter().sum();
+    let meses_con_gastos = valores.iter().filter(|valor| **valor > 0.0).count();
+    let promedio = if meses_con_gastos == 0 { 0.0 } else { gastado / meses_con_gastos as f64 };
+
+    let tercera_cifra = if con_ingreso {
+        let con_dato = valores.iter().zip(&ingresos).filter_map(|(valor, ingreso)| ingreso.map(|ingreso| (*valor, ingreso)));
+        let meses_ingreso = con_dato.clone().count();
+        let excedidos = con_dato.filter(|(valor, ingreso)| valor > ingreso).count();
+        let color = if excedidos > 0 { estilos::ANALISIS_EXCEDENTE } else { estilos::VERDE };
+        cifra("Meses sobre el ingreso", format!("{excedidos} de {meses_ingreso}"), color)
+    } else {
+        let (indice, maximo) = valores.iter().copied().enumerate()
+            .fold((0, 0.0_f64), |mejor, actual| if actual.1 > mejor.1 { actual } else { mejor });
+        let valor = if maximo > 0.0 {
+            format!("{} · {}", nombre_mes(indice as u32 + 1).unwrap_or(""), formatear_monto(maximo))
+        } else {
+            "Sin gastos".to_string()
+        };
+        cifra("Mes más alto", valor, estilos::ANALISIS_TEXTO_PRINCIPAL)
+    };
+
+    let cifras = row![
+        cifra(format!("Gastado en {}", estado.anio), formatear_monto(gastado), estilos::ANALISIS_TEXTO_PRINCIPAL),
+        cifra("Promedio por mes con gastos", formatear_monto(promedio.round()), estilos::ANALISIS_TEXTO_PRINCIPAL),
+        tercera_cifra,
+    ].spacing(16);
+
+    container(column![
+        row![encabezado_panel("Evolución anual", subtitulo), Space::new().width(Length::Fill), leyenda].align_y(Alignment::Start),
+        grafico_evolucion(estado),
+        container(Space::new()).width(Length::Fill).height(Length::Fixed(1.0))
+            .style(|_theme| container::Style { background: Some(Background::Color(estilos::ANALISIS_BORDE)), ..Default::default() }),
+        cifras,
+    ].spacing(10))
+        .width(Length::Fill).height(Length::Fill).padding(20).style(estilos::estilo_tarjeta)
+}
+
+fn cifra<'a>(nombre: impl iced::widget::text::IntoFragment<'a>, valor: String, color: Color) -> Element<'a, Message> {
+    column![texto_secundario(nombre, 12), texto_principal(valor, 16).font(estilos::negrita()).color(color)]
+        .spacing(2).width(Length::FillPortion(1)).into()
 }
 
 fn totales_del_anio(totales: &[TotalMensual], anio: i32) -> Vec<f64> {
@@ -399,19 +465,12 @@ fn lista_distribucion<'a>(items: impl Iterator<Item = (&'a String, f64)>, vacio:
     let mut filas = column![].spacing(12).padding([9, 0]);
     for (nombre, total) in items {
         let lleno = porcion_barra(total, suma);
-        let mut barra = row![container(text("")).width(Length::FillPortion(lleno)).height(Length::Fixed(8.0))
-            .style(move |_theme| container::Style { background: Some(Background::Color(color)), border: Border { radius: 4.0.into(), ..Border::default() }, ..Default::default() })];
-        if lleno < PORCIONES_BARRA {
-            barra = barra.push(Space::new().width(Length::FillPortion(PORCIONES_BARRA - lleno)));
-        }
-        let progreso = container(barra)
-            .height(Length::Fixed(8.0)).width(Length::FillPortion(3))
-            .style(|_theme| container::Style { background: Some(Background::Color(estilos::ANALISIS_BARRA_FONDO)), border: Border { radius: 4.0.into(), ..Border::default() }, ..Default::default() });
         filas = filas.push(row![
-            texto_principal(nombre, 14).width(Length::FillPortion(5)),
-            progreso,
-            texto_secundario(format!("{} · {}", formatear_monto(total), formatear_participacion(total, suma)), 12).width(Length::FillPortion(6)),
-        ].spacing(10).align_y(Alignment::Center));
+            container(texto_principal(nombre, 14).wrapping(iced::widget::text::Wrapping::None)).width(Length::Fixed(112.0)).clip(true),
+            barra_progreso(lleno, color, 8.0),
+            container(texto_secundario(format!("{} · {}", formatear_monto(total), formatear_participacion(total, suma)), 12))
+                .width(Length::Fixed(128.0)).align_right(Length::Fixed(128.0)),
+        ].spacing(12).align_y(Alignment::Center));
     }
     scrollable(filas).spacing(8).height(Length::Fill).into()
 }

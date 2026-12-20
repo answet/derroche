@@ -1,18 +1,14 @@
 use rusqlite::Connection;
 
-use iced::widget::{button, column, row, container, svg, text};
-use iced::{Element, Task, Length, Alignment, Background, Border};
-use iced::border::Radius;
+use iced::widget::{button, column, row, container, text};
+use iced::{Element, Task, Length, Alignment, Background, Border, Color};
 
-use super::{gastos, analisis, configuracion};
+use super::{gastos, analisis, configuracion, iconos};
 
 use crate::estilos;
 use crate::models::{Categoria, Persona, GastoDetalle, TotalMensual, GastoPorCategoria, GastoPorPersona, Configuracion, IngresoMensual};
 
 const ICONO: &[u8] = include_bytes!("../../assets/icono.png");
-const ICONO_GASTOS: &[u8] = include_bytes!("../../assets/gastos.svg");
-const ICONO_ANALISIS: &[u8] = include_bytes!("../../assets/analisis.svg");
-const ICONO_CONFIGURACION: &[u8] = include_bytes!("../../assets/configuracion.svg");
 
 pub fn run() -> iced::Result {
     let imagen = image::load_from_memory(ICONO)
@@ -30,6 +26,8 @@ pub fn run() -> iced::Result {
         .theme(iced::Theme::Dark)
         .window(iced::window::Settings {
             icon: Some(icono),
+            size: iced::Size::new(1280.0, 820.0),
+            min_size: Some(iced::Size::new(960.0, 640.0)),
             decorations: true,
             ..Default::default()
         })
@@ -305,7 +303,7 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
                 estado.gastos.modo_formulario,
                 gastos::ModoFormulario::ConfirmarEliminacion
             ) {
-                estado.gastos.modo_formulario = gastos::ModoFormulario::Cerrado;
+                estado.gastos.modo_formulario = gastos::ModoFormulario::Nuevo;
             }
 
             Task::none()
@@ -366,6 +364,7 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
                 .take()
                 .filter(|categoria| categorias.contains(categoria));
             estado.gastos.categorias = categorias.clone();
+            estado.gastos.completar_seleccion();
             estado.configuracion.categorias = categorias;
             Task::none()
         }
@@ -375,6 +374,13 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
                 .take()
                 .filter(|persona| personas.contains(persona));
             estado.gastos.personas = personas.clone();
+            estado.gastos.completar_seleccion();
+            // Una persona eliminada ya no tiene gastos que filtrar.
+            if estado.gastos.filtro_persona.as_ref()
+                .is_some_and(|nombre| !personas.iter().any(|persona| &persona.nombre == nombre))
+            {
+                estado.gastos.filtro_persona = None;
+            }
             estado.configuracion.personas = personas;
             Task::none()
         }
@@ -666,6 +672,7 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
             estado.gastos.anio = configuracion.anio_default as u32;
             estado.gastos.categorias = categorias;
             estado.gastos.personas = personas;
+            estado.gastos.completar_seleccion();
             estado.gastos.gastos = gastos;
             estado.analisis.mes = configuracion.mes_default;
             estado.analisis.anio = configuracion.anio_default;
@@ -695,157 +702,84 @@ fn view(estado: &Estado) -> Element<'_, Message> {
 }
 
 fn barra_navegacion(estado: &Estado) -> Element<'static, Message> {
-    let color_gastos = if estado.pantalla == Pantalla::Gastos {
-        estilos::FONDO_GASTOS
-    } else {
-        estilos::BOTONES_BARRA_SUPERIOR_INACTIVOS
+    let pestana = |icono: &'static [u8], etiqueta: &'static str, pantalla: Pantalla, mensaje: Message| {
+        let activa = estado.pantalla == pantalla;
+
+        button(
+            row![
+                iconos::icono(icono, 16.0, if activa { estilos::TEXTO } else { estilos::TEXTO_SUAVE }),
+                text(etiqueta).size(14).font(estilos::negrita()),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 16])
+        .on_press(mensaje)
+        .style(move |_theme, status| {
+            let fondo = if activa {
+                estilos::BORDE
+            } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                estilos::FONDO
+            } else {
+                estilos::TARJETA
+            };
+
+            button::Style {
+                background: Some(Background::Color(fondo)),
+                text_color: if activa { estilos::TEXTO } else { estilos::TEXTO_SUAVE },
+                border: Border {
+                    color: if activa { Color { a: 0.4, ..estilos::ACENTO } } else { Color::TRANSPARENT },
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                ..Default::default()
+            }
+        })
     };
 
-    let color_analisis = if estado.pantalla == Pantalla::Analisis {
-        estilos::FONDO_ANALISIS
-    } else {
-        estilos::BOTONES_BARRA_SUPERIOR_INACTIVOS
-    };
+    let marca = row![
+        container(iconos::icono(iconos::BILLETERA, 16.0, estilos::CAMPO))
+            .center(Length::Fixed(32.0))
+            .style(|_theme| container::Style {
+                background: Some(Background::Color(estilos::ACENTO)),
+                border: Border { radius: 8.0.into(), ..Border::default() },
+                ..Default::default()
+            }),
+        text("Derroche").size(18).font(estilos::negrita()).color(estilos::TEXTO),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
 
-    let color_configuracion = if estado.pantalla == Pantalla::Configuracion {
-        estilos::FONDO_CONFIGURACION
-    } else {
-        estilos::BOTONES_BARRA_SUPERIOR_INACTIVOS
-    };
+    let pestanas = row![
+        pestana(iconos::GASTOS, "Gastos", Pantalla::Gastos, Message::MostrarGastos),
+        pestana(iconos::ANALISIS, "Análisis", Pantalla::Analisis, Message::MostrarAnalisis),
+        pestana(iconos::CONFIGURACION, "Configuración", Pantalla::Configuracion, Message::MostrarConfiguracion),
+    ]
+    .spacing(8);
 
+    let datos_locales = row![
+        iconos::icono(iconos::DISCO, 14.0, estilos::TEXTO_TENUE),
+        text("Datos locales").size(12).color(estilos::TEXTO_TENUE),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    // Los extremos ocupan lo mismo para que las pestañas queden centradas.
     container(
         row![
-            container(
-                button(
-                        row![
-                            svg(svg::Handle::from_memory(ICONO_GASTOS))
-                                .width(20)
-                                .height(20)
-                                .style(|_theme, _status| svg::Style {
-                                    color: Some(estilos::TEXTO_BARRA_SUPERIOR),
-                                }),
-
-                            text("Gastos"),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center)
-                    )
-                    .on_press(Message::MostrarGastos)
-                    .style(|_theme, _status| button::Style {
-                        background: None,
-                        text_color: estilos::TEXTO_BARRA_SUPERIOR,
-                        border: Border::default(),
-                        ..Default::default()
-                    })
-            )
-            .padding([8, 16])
-            .style(move |_theme| container::Style {
-                background: Some(Background::Color(color_gastos)),
-                border: Border {
-                    color: color_gastos,
-                    width: 0.0,
-                    radius: Radius {
-                        top_left: 14.0,
-                        top_right: 14.0,
-                        bottom_right: 0.0,
-                        bottom_left: 0.0,
-                    },
-                },
-                ..Default::default()
-            }),
-
-            container(
-                button(
-                        row![
-                            svg(svg::Handle::from_memory(ICONO_ANALISIS))
-                                .width(20)
-                                .height(20)
-                                .style(|_theme, _status| svg::Style {
-                                    color: Some(estilos::TEXTO_BARRA_SUPERIOR),
-                                }),
-
-                            text("Analisis"),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center)
-                    )
-                    .on_press(Message::MostrarAnalisis)
-                    .style(|_theme, _status| button::Style {
-                        background: None,
-                        text_color: estilos::TEXTO_BARRA_SUPERIOR,
-                        border: Border::default(),
-                        ..Default::default()
-                    })
-            )
-            .padding([8, 16])
-            .style(move |_theme| container::Style {
-                background: Some(Background::Color(color_analisis)),
-                border: Border {
-                    color: color_analisis,
-                    width: 0.0,
-                    radius: Radius {
-                        top_left: 14.0,
-                        top_right: 14.0,
-                        bottom_right: 0.0,
-                        bottom_left: 0.0,
-                    },
-                },
-                ..Default::default()
-            }),
-
-            container(
-                button(
-                        row![
-                            svg(svg::Handle::from_memory(ICONO_CONFIGURACION))
-                                .width(20)
-                                .height(20)
-                                .style(|_theme, _status| svg::Style {
-                                    color: Some(estilos::TEXTO_BARRA_SUPERIOR),
-                                }),
-
-                            text("Configuracion"),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center)
-                    )
-                    .on_press(Message::MostrarConfiguracion)
-                    .style(|_theme, _status| button::Style {
-                        background: None,
-                        text_color: estilos::TEXTO_BARRA_SUPERIOR,
-                        border: Border::default(),
-                        ..Default::default()
-                    })
-            )
-            .padding([8, 16])
-            .style(move |_theme| container::Style {
-                background: Some(Background::Color(color_configuracion)),
-                border: Border {
-                    color: color_configuracion,
-                    width: 0.0,
-                    radius: Radius {
-                        top_left: 14.0,
-                        top_right: 14.0,
-                        bottom_right: 0.0,
-                        bottom_left: 0.0,
-                    },
-                },
-                ..Default::default()
-            }),
+            container(marca).width(Length::Fill),
+            pestanas,
+            container(datos_locales).width(Length::Fill).align_right(Length::Fill),
         ]
-        .spacing(10)
-        .align_y(Alignment::End),
+        .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .height(Length::Shrink)
-    .padding(iced::Padding {
-        top: 10.0,
-        right: 10.0,
-        bottom: 0.0,
-        left: 10.0,
-    })
+    .height(Length::Fixed(56.0))
+    .padding([0, 24])
+    .center_y(Length::Fixed(56.0))
     .style(|_theme| container::Style {
         background: Some(Background::Color(estilos::FONDO_BARRA_SUPERIOR)),
-        border: Border::default(),
+        border: Border { color: estilos::TARJETA, width: 1.0, radius: 0.0.into() },
         ..Default::default()
     })
     .into()
@@ -887,7 +821,8 @@ mod tests {
             Categoria { id: 1, nombre: "Sin Categoria".to_string() },
         ]));
 
-        assert_eq!(estado.gastos.categoria, None);
+        // La categoría eliminada se reemplaza por la inicial.
+        assert_eq!(estado.gastos.categoria, Some(Categoria { id: 1, nombre: "Sin Categoria".to_string() }));
     }
 
     #[test]
@@ -899,6 +834,6 @@ mod tests {
         let _ = update(&mut estado, Message::MostrarGastos);
 
         assert_eq!(estado.gastos.gasto_seleccionado, None);
-        assert!(matches!(estado.gastos.modo_formulario, gastos::ModoFormulario::Cerrado));
+        assert!(matches!(estado.gastos.modo_formulario, gastos::ModoFormulario::Nuevo));
     }
 }

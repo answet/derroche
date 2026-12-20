@@ -1,4 +1,5 @@
 use iced::{Element, Task, Length, Alignment, Background, Color, Border, Theme};
+use iced::widget::text::Wrapping;
 use iced::widget::{
     column,
     text,
@@ -13,9 +14,12 @@ use iced::widget::{
 };
 
 use chrono::{Datelike, NaiveDate, Local};
-use crate::formato::{anios_alrededor, formatear_monto, nombre_mes, numero_mes, MESES};
+use crate::formato::{
+    anios_alrededor, formatear_monto, nombre_mes, numero_mes, periodo_anterior, periodo_siguiente, MESES,
+};
 use crate::models::{Categoria, Persona, GastoDetalle};
 use crate::estilos;
+use super::{componentes, iconos};
 
 const DIAS: [u32; 31] = [
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
@@ -27,7 +31,6 @@ const DIAS: [u32; 31] = [
 #[derive(Debug, Clone, Copy, Default)]
 pub enum ModoFormulario {
     #[default]
-    Cerrado,
     Nuevo,
     Editar(i32),
     ConfirmarEliminacion,
@@ -60,13 +63,11 @@ pub enum Message {
     PersonaSeleccionada(Persona),
 
     Agregar,
-    MostrarFormulario,
-    CerrarFormulario,
+    Limpiar,
     EditarGasto,
     SolicitarEliminarGasto,
     ConfirmarEliminarGasto,
     CancelarEliminarGasto,
-    DeseleccionarGasto,
 
     GastoAgregado(Result<(), String>),
     GastoEliminado(Result<(), String>),
@@ -74,6 +75,11 @@ pub enum Message {
     GastosCargados(Result<Vec<GastoDetalle>, String>),
 
     MesSeleccionado(String),
+    AnioListaSeleccionado(i32),
+    PeriodoAnterior,
+    PeriodoSiguiente,
+    BusquedaCambiada(String),
+    FiltroPersonaSeleccionado(String),
     GastoSeleccionado(i32),
 
     GuardarEdicion,
@@ -99,6 +105,10 @@ pub struct Estado {
     pub mes: u32,
     pub anio: u32,
 
+    pub busqueda: String,
+    /// `None` muestra los gastos de todas las personas.
+    pub filtro_persona: Option<String>,
+
     pub error: Option<String>,
 
     pub modo_formulario: ModoFormulario,
@@ -109,6 +119,19 @@ pub struct Estado {
     pub dia: u32,
     pub mes_fecha: u32,
     pub anio_fecha: u32,
+}
+
+impl Estado {
+    /// Completa la categoría y la persona del formulario con los valores iniciales si faltan.
+    pub fn completar_seleccion(&mut self) {
+        if self.categoria.is_none() {
+            self.categoria = self.categorias.iter().find(|categoria| categoria.nombre == "Sin Categoria").cloned();
+        }
+
+        if self.persona.is_none() {
+            self.persona = self.personas.iter().find(|persona| persona.nombre == "General").cloned();
+        }
+    }
 }
 
 impl Default for Estado {
@@ -137,9 +160,12 @@ impl Default for Estado {
             mes: hoy.month(),
             anio: hoy.year() as u32,
 
+            busqueda: String::new(),
+            filtro_persona: None,
+
             error: None,
 
-            modo_formulario: ModoFormulario::Cerrado,
+            modo_formulario: ModoFormulario::Nuevo,
 
             columna_orden: ColumnaOrden::Fecha,
             direccion_orden: DireccionOrden::Descendente,
@@ -203,7 +229,7 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
 
                     reiniciar_formulario(estado);
 
-                    estado.modo_formulario = ModoFormulario::Cerrado;
+                    estado.modo_formulario = ModoFormulario::Nuevo;
 
                     return Task::perform(
                         async {
@@ -226,33 +252,50 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
             }
         }
 
+        Message::AnioListaSeleccionado(anio) => {
+            if let Ok(anio) = u32::try_from(anio) {
+                estado.anio = anio;
+                estado.gasto_seleccionado = None;
+            }
+        }
+
+        Message::PeriodoAnterior | Message::PeriodoSiguiente => {
+            let mover = if matches!(mensaje, Message::PeriodoAnterior) { periodo_anterior } else { periodo_siguiente };
+            let (mes, anio) = mover(estado.mes, estado.anio as i32);
+
+            if let Ok(anio) = u32::try_from(anio) {
+                estado.mes = mes;
+                estado.anio = anio;
+                estado.gasto_seleccionado = None;
+            }
+        }
+
+        Message::BusquedaCambiada(busqueda) => {
+            estado.busqueda = busqueda;
+        }
+
+        Message::FiltroPersonaSeleccionado(persona) => {
+            estado.filtro_persona = (persona != TODAS_LAS_PERSONAS).then_some(persona);
+        }
+
+        // Volver a elegir la fila seleccionada la deselecciona.
         Message::GastoSeleccionado(id) => {
-            estado.gasto_seleccionado = Some(id);
+            estado.gasto_seleccionado = (estado.gasto_seleccionado != Some(id)).then_some(id);
         }
 
-        Message::DeseleccionarGasto => {
-            estado.gasto_seleccionado = None;
-        }
-
-        Message::MostrarFormulario => {
+        Message::Limpiar => {
             estado.modo_formulario = ModoFormulario::Nuevo;
             reiniciar_formulario(estado);
             estado.error = None;
         }
 
-        Message::CerrarFormulario => {
-            estado.modo_formulario = ModoFormulario::Cerrado;
-            estado.error = None;
-
-            estado.descripcion.clear();
-            estado.monto.clear();
-            estado.fecha.clear();
-            estado.categoria = None;
-            estado.persona = None;
-        }
-
         Message::SolicitarEliminarGasto => {
             if estado.gasto_seleccionado.is_some() {
+                // Al cancelar se vuelve a un formulario nuevo, no a la edición.
+                if matches!(estado.modo_formulario, ModoFormulario::Editar(_)) {
+                    reiniciar_formulario(estado);
+                }
+
                 estado.error = None;
                 estado.modo_formulario = ModoFormulario::ConfirmarEliminacion;
             }
@@ -260,7 +303,7 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
 
         Message::CancelarEliminarGasto => {
             estado.error = None;
-            estado.modo_formulario = ModoFormulario::Cerrado;
+            estado.modo_formulario = ModoFormulario::Nuevo;
         }
 
         Message::ConfirmarEliminarGasto => {
@@ -281,7 +324,7 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
                     estado.gasto_seleccionado = None;
 
                     if matches!(estado.modo_formulario, ModoFormulario::ConfirmarEliminacion) {
-                        estado.modo_formulario = ModoFormulario::Cerrado;
+                        estado.modo_formulario = ModoFormulario::Nuevo;
                     }
 
                     return Task::perform(
@@ -383,14 +426,10 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
                 Ok(()) => {
                     estado.error = None;
 
-                    estado.descripcion.clear();
-                    estado.monto.clear();
-                    estado.fecha.clear();
-                    estado.categoria = None;
-                    estado.persona = None;
+                    reiniciar_formulario(estado);
 
                     estado.gasto_seleccionado = None;
-                    estado.modo_formulario = ModoFormulario::Cerrado;
+                    estado.modo_formulario = ModoFormulario::Nuevo;
 
                     return Task::perform(
                         async {
@@ -439,335 +478,684 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
     Task::none()
 }
 
-fn formulario(estado: &Estado) -> Element<'_, Message> {
-    let anios = anios_alrededor(estado.anio_fecha as i32)
-        .into_iter()
-        .filter_map(|anio| u32::try_from(anio).ok())
-        .collect::<Vec<_>>();
+pub fn view(estado: &Estado) -> Element<'_, Message> {
+    let lista = responsive(move |tamano| {
+        column![barra_herramientas(estado, tamano.width), tarjeta_tabla(estado)]
+            .spacing(16)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    });
 
-    let mensaje_error = match &estado.error {
-        Some(error) => text(error).color(estilos::TEXTO_ERROR),
-        None => text(""),
-    };
-
-    let boton_guardar = match estado.modo_formulario {
-        ModoFormulario::Nuevo => {
-            button("Agregar")
-                .on_press(Message::Agregar)
-                .style(estilos::estilo_boton_gastos)
-        }
-
-        ModoFormulario::Editar(_) => {
-            button("Guardar")
-                .on_press(Message::GuardarEdicion)
-                .style(estilos::estilo_boton_gastos)
-        }
-
-        ModoFormulario::Cerrado => {
-            button("Cerrar")
-        }
-
-        ModoFormulario::ConfirmarEliminacion => {
-            button("Cerrar")
-        }
-    };
-
-    let contenido_formulario = column![
-        row![
-            pick_list(
-                DIAS,
-                Some(estado.dia),
-                Message::DiaSeleccionado,
-            )
-            .style(|_theme, _status| pick_list::Style {
-                text_color: estilos::GASTOS_TEXTO_SELECTOR_SELECCIONADO,
-                background: Background::Color(estilos::FONDO_GASTOS),
-                placeholder_color: estilos::GASTOS_TEXTO_SELECTOR,
-                handle_color: estilos::GASTOS_TEXTO_SELECTOR,
-                border: Border {
-                    color: estilos::BORDE_TABLA_GASTOS,
-                    width: 1.0,
-                    radius: 8.0.into(),
-                }
-            })
-            .menu_style(estilos::estilo_menu_selector),
-
-            pick_list(
-                MESES,
-                nombre_mes(estado.mes_fecha),
-                |mes| Message::MesFechaSeleccionado(mes.to_string()),
-            )
-            .style(|_theme, _status| pick_list::Style {
-                text_color: estilos::GASTOS_TEXTO_SELECTOR_SELECCIONADO,
-                background: Background::Color(estilos::FONDO_GASTOS),
-                placeholder_color: estilos::GASTOS_TEXTO_SELECTOR,
-                handle_color: estilos::GASTOS_TEXTO_SELECTOR,
-                border: Border {
-                    color: estilos::BORDE_TABLA_GASTOS,
-                    width: 1.0,
-                    radius: 8.0.into(),
-                }
-            })
-            .menu_style(estilos::estilo_menu_selector),
-
-            pick_list(
-                anios,
-                Some(estado.anio_fecha),
-                Message::AnioSeleccionado,
-            )
-            .style(|_theme, _status| pick_list::Style {
-                text_color: estilos::GASTOS_TEXTO_SELECTOR_SELECCIONADO,
-                background: Background::Color(estilos::FONDO_GASTOS),
-                placeholder_color: estilos::GASTOS_TEXTO_SELECTOR,
-                handle_color: estilos::GASTOS_TEXTO_SELECTOR,
-                border: Border {
-                    color: estilos::BORDE_TABLA_GASTOS,
-                    width: 1.0,
-                    radius: 8.0.into(),
-                }
-            })
-            .menu_style(estilos::estilo_menu_selector),
-
-        ]
-        .spacing(10),
-
-        text_input("Monto", &estado.monto)
-            .on_input(Message::MontoCambiado)
-            .width(Length::Fixed(200.0))
-            .style(|_theme, _status| text_input::Style {
-                background: Background::Color(estilos::FONDO_GASTOS),
-                border: Border {
-                    color: estilos::BORDE_TABLA_GASTOS,
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
-                icon: estilos::GASTOS_TEXTO_SELECTOR_SELECCIONADO,
-                placeholder: estilos::GASTOS_TEXTO_SELECTOR_SELECCIONADO,
-                value: estilos::GASTOS_TEXTO_SELECTOR_SELECCIONADO,
-                selection: estilos::GASTOS_TEXTO_SELECTOR,
-            }),
-
-        text_input("Descripcion", &estado.descripcion)
-            .on_input(Message::DescripcionCambiada)
-            .width(Length::Fixed(200.0))
-            .style(|_theme, _status| text_input::Style {
-                background: Background::Color(estilos::FONDO_GASTOS),
-                border: Border {
-                    color: estilos::BORDE_TABLA_GASTOS,
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
-                icon: estilos::GASTOS_TEXTO_SELECTOR_SELECCIONADO,
-                placeholder: estilos::GASTOS_TEXTO_SELECTOR_SELECCIONADO,
-                value: estilos::GASTOS_TEXTO_SELECTOR_SELECCIONADO,
-                selection: estilos::GASTOS_TEXTO_SELECTOR,
-            }),
-
-        pick_list(
-            estado.categorias.as_slice(),
-            estado.categoria.as_ref(),
-            Message::CategoriaSeleccionada,
-        )
-        .style(|_theme, _status| pick_list::Style {
-            text_color: estilos::GASTOS_TEXTO_SELECTOR_SELECCIONADO,
-            background: Background::Color(estilos::FONDO_GASTOS),
-            placeholder_color: estilos::GASTOS_TEXTO_SELECTOR,
-            handle_color: estilos::GASTOS_TEXTO_SELECTOR,
-            border: Border {
-                    color: estilos::BORDE_TABLA_GASTOS,
-                    width: 1.0,
-                    radius: 8.0.into(),
-                }
-        })
-            .menu_style(estilos::estilo_menu_selector),
-
-        pick_list(
-            estado.personas.as_slice(),
-            estado.persona.as_ref(),
-            Message::PersonaSeleccionada,
-        )
-        .style(|_theme, _status| pick_list::Style {
-            text_color: estilos::GASTOS_TEXTO_SELECTOR_SELECCIONADO,
-            background: Background::Color(estilos::FONDO_GASTOS),
-            placeholder_color: estilos::GASTOS_TEXTO_SELECTOR,
-            handle_color: estilos::GASTOS_TEXTO_SELECTOR,
-            border: Border {
-                    color: estilos::BORDE_TABLA_GASTOS,
-                    width: 1.0,
-                    radius: 8.0.into(),
-                }
-        })
-            .menu_style(estilos::estilo_menu_selector),
-
-        mensaje_error,
-
-        container(
-            row![
-                Space::new().width(Length::Fill),
-
-                button("Cancelar")
-                    .on_press(Message::CerrarFormulario)
-                    .style(estilos::estilo_boton_gastos),
-
-                boton_guardar,
-
-                Space::new().width(Length::Fill),
-            ]
-            .spacing(10),
-        )
-        .width(Length::Fixed(300.0))
-        .padding(10)
-        .style(|_theme| container::Style {
-            background: Some(Background::Color(estilos::FONDO_BOTONES_GASTOS)),
-            border: Border {
-                color: estilos::BORDE_BOTONES_GASTOS,
-                width: 1.0,
-                radius: 14.0.into(),
-            },
-            ..Default::default()
-        }),
-    ]
-    .width(Length::Fill)
-    .spacing(10)
-    .align_x(Alignment::Center);
-
-    container(
-        container(contenido_formulario)
-            .width(Length::Fixed(500.0))
-            .padding(30)
-            .style(|_theme| container::Style {
-                background: Some(Background::Color(estilos::FONDO_TABLA_GASTOS)),
-                border: Border {
-                    color: estilos::BORDE_TABLA_GASTOS,
-                    width: 1.0,
-                    radius: 14.0.into(),
-                },
-                ..Default::default()
-            })
-        )
+    container(row![lista, panel_lateral(estado)].spacing(20).height(Length::Fill))
+        .padding(24)
         .width(Length::Fill)
         .height(Length::Fill)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
         .style(|_theme| container::Style {
-            background: Some(Background::Color(estilos::FONDO_GASTOS)),
+            background: Some(Background::Color(estilos::FONDO)),
             ..Default::default()
         })
         .into()
 }
 
-pub fn view(estado: &Estado) -> Element<'_, Message> {
-    match estado.modo_formulario {
-        ModoFormulario::Nuevo | ModoFormulario::Editar(_) => {
-            formulario(estado)
+// Bajo este ancho, la búsqueda y el filtro pasan debajo del período.
+const ANCHO_BARRA_COMPACTA: f32 = 760.0;
+
+fn barra_herramientas(estado: &Estado, ancho_disponible: f32) -> Element<'_, Message> {
+    let periodo = componentes::selector_periodo(
+        estado.mes,
+        estado.anio as i32,
+        Message::MesSeleccionado,
+        Message::AnioListaSeleccionado,
+        Message::PeriodoAnterior,
+        Message::PeriodoSiguiente,
+    );
+
+    let buscador = container(
+        row![
+            iconos::icono(iconos::BUSCAR, 16.0, estilos::TEXTO_TENUE),
+            text_input("Buscar gasto…", &estado.busqueda)
+                .on_input(Message::BusquedaCambiada)
+                .size(14)
+                .padding([9, 0])
+                .style(estilos::estilo_campo_sin_borde),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([0, 12])
+    .style(estilos::estilo_caja_campo);
+
+    let mut opciones = vec![TODAS_LAS_PERSONAS.to_string()];
+    opciones.extend(estado.personas.iter().map(|persona| persona.nombre.clone()));
+
+    let filtro = pick_list(
+        opciones,
+        Some(estado.filtro_persona.clone().unwrap_or_else(|| TODAS_LAS_PERSONAS.to_string())),
+        Message::FiltroPersonaSeleccionado,
+    )
+    .text_size(14)
+    .padding([9, 12])
+    .style(estilos::estilo_selector_tarjeta)
+    .menu_style(estilos::estilo_menu_selector);
+
+    if ancho_disponible < ANCHO_BARRA_COMPACTA {
+        column![
+            periodo,
+            row![buscador.width(Length::Fill), filtro].spacing(12).align_y(Alignment::Center),
+        ]
+        .spacing(12)
+        .into()
+    } else {
+        row![periodo, Space::new().width(Length::Fill), buscador.width(Length::Fixed(240.0)), filtro]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into()
+    }
+}
+
+/// Gastos del período que pasan la búsqueda y el filtro, ya ordenados, y cuántos tiene el período.
+fn gastos_visibles(estado: &Estado) -> (Vec<&GastoDetalle>, usize) {
+    let mut del_periodo: Vec<(&GastoDetalle, NaiveDate)> = estado
+        .gastos
+        .iter()
+        .filter_map(|gasto| {
+            let fecha = NaiveDate::parse_from_str(&gasto.fecha, "%d-%m-%Y").ok()?;
+            (fecha.month() == estado.mes && fecha.year() as u32 == estado.anio).then_some((gasto, fecha))
+        })
+        .collect();
+
+    let cantidad_periodo = del_periodo.len();
+    let busqueda = estado.busqueda.trim().to_lowercase();
+
+    del_periodo.retain(|(gasto, _)| {
+        let coincide_persona = estado
+            .filtro_persona
+            .as_ref()
+            .is_none_or(|persona| &gasto.persona == persona);
+
+        let coincide_busqueda = busqueda.is_empty()
+            || [&gasto.descripcion, &gasto.categoria, &gasto.persona]
+                .iter()
+                .any(|campo| campo.to_lowercase().contains(&busqueda));
+
+        coincide_persona && coincide_busqueda
+    });
+
+    del_periodo.sort_by(|(gasto_a, fecha_a), (gasto_b, fecha_b)| {
+        let orden = match estado.columna_orden {
+            ColumnaOrden::Descripcion => gasto_a.descripcion.cmp(&gasto_b.descripcion),
+            ColumnaOrden::Monto => gasto_a
+                .monto
+                .partial_cmp(&gasto_b.monto)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            ColumnaOrden::Persona => gasto_a.persona.cmp(&gasto_b.persona),
+            ColumnaOrden::Categoria => gasto_a.categoria.cmp(&gasto_b.categoria),
+            ColumnaOrden::Fecha => fecha_a.cmp(fecha_b),
+        };
+
+        match estado.direccion_orden {
+            DireccionOrden::Ascendente => orden,
+            DireccionOrden::Descendente => orden.reverse(),
+        }
+    });
+
+    (del_periodo.into_iter().map(|(gasto, _)| gasto).collect(), cantidad_periodo)
+}
+
+// Bajo este ancho, los metadatos pasan a una segunda línea para preservar legibilidad.
+const ANCHO_TABLA_COMPACTA: f32 = 560.0;
+
+const TODAS_LAS_PERSONAS: &str = "Todas las personas";
+
+// Proporciones de las columnas: descripción, monto, persona, categoría y fecha.
+const COLUMNAS: [u16; 5] = [26, 11, 10, 13, 10];
+const ANCHO_ACCIONES: f32 = 64.0;
+
+fn tarjeta_tabla(estado: &Estado) -> Element<'_, Message> {
+    let (visibles, cantidad_periodo) = gastos_visibles(estado);
+    let total: f64 = visibles.iter().map(|gasto| gasto.monto).sum();
+    let cantidad = visibles.len();
+
+    let cuerpo: Element<'_, Message> = if visibles.is_empty() {
+        let mensaje = if cantidad_periodo == 0 {
+            format!(
+                "No hay gastos en {} de {}.",
+                nombre_mes(estado.mes).unwrap_or("").to_lowercase(),
+                estado.anio,
+            )
+        } else {
+            "Ningún gasto coincide con la búsqueda.".to_string()
+        };
+
+        container(text(mensaje).size(14).color(estilos::TEXTO_TENUE))
+            .center(Length::Fill)
+            .into()
+    } else {
+        responsive(move |tamano| tabla(estado, visibles.clone(), tamano.width)).into()
+    };
+
+    let resumen = if cantidad == cantidad_periodo {
+        format!("{cantidad} {}", if cantidad == 1 { "gasto" } else { "gastos" })
+    } else {
+        format!("Mostrando {cantidad} de {cantidad_periodo} gastos")
+    };
+
+    let pie = row![
+        text(format!("{resumen} · ordenados por {}", nombre_columna(estado.columna_orden)))
+            .size(12)
+            .color(estilos::TEXTO_TENUE),
+        Space::new().width(Length::Fill),
+        text(format!("Total {}", formatear_monto(total)))
+            .size(13)
+            .font(estilos::negrita())
+            .color(estilos::TEXTO),
+    ]
+    .align_y(Alignment::Center)
+    .padding([0, 16]);
+
+    container(column![cuerpo, separador(), pie].spacing(10).height(Length::Fill))
+        .padding([12, 12])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(estilos::estilo_tarjeta)
+        .into()
+}
+
+fn separador<'a>() -> Element<'a, Message> {
+    container(Space::new())
+        .width(Length::Fill)
+        .height(Length::Fixed(1.0))
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(estilos::BORDE)),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn tabla<'a>(estado: &'a Estado, visibles: Vec<&'a GastoDetalle>, ancho_disponible: f32) -> Element<'a, Message> {
+    let compacta = ancho_disponible < ANCHO_TABLA_COMPACTA;
+
+    let encabezado: Element<'a, Message> = if compacta {
+        row![
+            encabezado_columna("Descripción", ColumnaOrden::Descripcion, estado, false).width(Length::Fill),
+            encabezado_columna("Monto", ColumnaOrden::Monto, estado, true).width(Length::Fixed(120.0)),
+        ]
+        .spacing(12)
+        .into()
+    } else {
+        row![
+            encabezado_columna("Descripción", ColumnaOrden::Descripcion, estado, false)
+                .width(Length::FillPortion(COLUMNAS[0])),
+            encabezado_columna("Monto", ColumnaOrden::Monto, estado, true)
+                .width(Length::FillPortion(COLUMNAS[1])),
+            encabezado_columna("Persona", ColumnaOrden::Persona, estado, false)
+                .width(Length::FillPortion(COLUMNAS[2])),
+            encabezado_columna("Categoría", ColumnaOrden::Categoria, estado, false)
+                .width(Length::FillPortion(COLUMNAS[3])),
+            encabezado_columna("Fecha", ColumnaOrden::Fecha, estado, false)
+                .width(Length::FillPortion(COLUMNAS[4])),
+            Space::new().width(Length::Fixed(ANCHO_ACCIONES)),
+        ]
+        .spacing(12)
+        .into()
+    };
+
+    let mut filas = column![].spacing(4);
+
+    for (indice, gasto) in visibles.into_iter().enumerate() {
+        filas = filas.push(fila_gasto(estado, gasto, indice % 2 == 0, compacta));
+    }
+
+    column![
+        container(encabezado).padding([4, 16]),
+        separador(),
+        scrollable(filas).spacing(6).height(Length::Fill),
+    ]
+    .spacing(8)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn encabezado_columna<'a>(
+    nombre: &str,
+    columna: ColumnaOrden,
+    estado: &Estado,
+    a_la_derecha: bool,
+) -> button::Button<'a, Message> {
+    let activa = estado.columna_orden == columna;
+
+    let flecha = match (activa, estado.direccion_orden) {
+        (false, _) => "",
+        (true, DireccionOrden::Ascendente) => " ↑",
+        (true, DireccionOrden::Descendente) => " ↓",
+    };
+
+    button(
+        text(format!("{}{flecha}", nombre.to_uppercase()))
+            .size(12)
+            .font(estilos::negrita())
+            .width(Length::Fill)
+            .align_x(if a_la_derecha { Alignment::End } else { Alignment::Start }),
+    )
+    .padding(0)
+    .on_press(Message::OrdenarPor(columna))
+    .style(move |_theme, status| button::Style {
+        background: None,
+        text_color: if activa {
+            estilos::ACENTO
+        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+            estilos::TEXTO
+        } else {
+            estilos::TEXTO_TENUE
+        },
+        ..Default::default()
+    })
+}
+
+fn nombre_columna(columna: ColumnaOrden) -> &'static str {
+    match columna {
+        ColumnaOrden::Descripcion => "descripción",
+        ColumnaOrden::Monto => "monto",
+        ColumnaOrden::Persona => "persona",
+        ColumnaOrden::Categoria => "categoría",
+        ColumnaOrden::Fecha => "fecha",
+    }
+}
+
+fn celda<'a>(contenido: impl Into<Element<'a, Message>>, porcion: u16) -> Element<'a, Message> {
+    container(contenido)
+        .width(Length::FillPortion(porcion))
+        .clip(true)
+        .into()
+}
+
+fn texto_celda<'a>(contenido: impl text::IntoFragment<'a>, color: Color) -> iced::widget::Text<'a> {
+    text(contenido).size(14).color(color).wrapping(Wrapping::None)
+}
+
+fn color_categoria(estado: &Estado, categoria: &str) -> Color {
+    let indice = estado
+        .categorias
+        .iter()
+        .position(|item| item.nombre == categoria)
+        .unwrap_or_else(|| categoria.bytes().map(usize::from).sum());
+
+    estilos::COLORES_CATEGORIAS[indice % estilos::COLORES_CATEGORIAS.len()]
+}
+
+fn etiqueta_categoria<'a>(estado: &Estado, categoria: &'a str, tamano: u32) -> Element<'a, Message> {
+    let color = color_categoria(estado, categoria);
+
+    row![
+        container(Space::new())
+            .width(Length::Fixed(8.0))
+            .height(Length::Fixed(8.0))
+            .style(move |_theme| container::Style {
+                background: Some(Background::Color(color)),
+                border: Border { radius: 4.0.into(), ..Border::default() },
+                ..Default::default()
+            }),
+        text(categoria).size(tamano).color(estilos::TEXTO_SUAVE).wrapping(Wrapping::None),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn boton_icono<'a>(
+    icono: &'static [u8],
+    mensaje: Message,
+    estilo: fn(&Theme, button::Status) -> button::Style,
+) -> Element<'a, Message> {
+    button(container(iconos::icono(icono, 14.0, estilos::TEXTO)).center(Length::Fixed(28.0)))
+        .padding(0)
+        .on_press(mensaje)
+        .style(estilo)
+        .into()
+}
+
+fn fila_gasto<'a>(estado: &'a Estado, gasto: &'a GastoDetalle, par: bool, compacta: bool) -> Element<'a, Message> {
+    let seleccionado = estado.gasto_seleccionado == Some(gasto.id);
+    let fecha = gasto.fecha.replace('-', "/");
+
+    let acciones: Element<'a, Message> = if seleccionado {
+        row![
+            boton_icono(iconos::EDITAR, Message::EditarGasto, estilos::estilo_boton_azul),
+            boton_icono(iconos::ELIMINAR, Message::SolicitarEliminarGasto, estilos::estilo_boton_peligro),
+        ]
+        .spacing(4)
+        .into()
+    } else {
+        Space::new().into()
+    };
+
+    let monto = texto_celda(formatear_monto(gasto.monto), estilos::TEXTO).font(estilos::negrita());
+
+    let contenido: Element<'a, Message> = if compacta {
+        column![
+            row![
+                celda(texto_celda(&gasto.descripcion, estilos::TEXTO).font(estilos::negrita()), 1),
+                container(monto).width(Length::Fixed(120.0)).align_right(Length::Fixed(120.0)),
+            ]
+            .spacing(12),
+            row![
+                text(format!("{fecha} · {}", gasto.persona)).size(12).color(estilos::TEXTO_TENUE),
+                etiqueta_categoria(estado, &gasto.categoria, 12),
+                Space::new().width(Length::Fill),
+                acciones,
+            ]
+            .spacing(12)
+            .height(Length::Fixed(28.0))
+            .align_y(Alignment::Center),
+        ]
+        .spacing(2)
+        .into()
+    } else {
+        row![
+            celda(texto_celda(&gasto.descripcion, estilos::TEXTO).font(estilos::negrita()), COLUMNAS[0]),
+            container(monto).width(Length::FillPortion(COLUMNAS[1])).align_right(Length::FillPortion(COLUMNAS[1])),
+            celda(texto_celda(&gasto.persona, estilos::TEXTO_SUAVE), COLUMNAS[2]),
+            celda(etiqueta_categoria(estado, &gasto.categoria, 14), COLUMNAS[3]),
+            celda(texto_celda(fecha, estilos::TEXTO_TENUE), COLUMNAS[4]),
+            container(acciones).width(Length::Fixed(ANCHO_ACCIONES)).align_right(Length::Fixed(ANCHO_ACCIONES)),
+        ]
+        .spacing(12)
+        .height(Length::Fixed(28.0))
+        .align_y(Alignment::Center)
+        .into()
+    };
+
+    button(contenido)
+        .padding([6, 16])
+        .width(Length::Fill)
+        .on_press(Message::GastoSeleccionado(gasto.id))
+        .style(move |_theme, status| estilo_fila_gasto(seleccionado, par, status))
+        .into()
+}
+
+fn estilo_fila_gasto(seleccionado: bool, par: bool, status: button::Status) -> button::Style {
+    let fondo = if seleccionado {
+        estilos::BORDE
+    } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        estilos::FILA_RESALTADA
+    } else if par {
+        estilos::TARJETA_ALTERNA
+    } else {
+        estilos::TARJETA
+    };
+
+    button::Style {
+        background: Some(Background::Color(fondo)),
+        text_color: estilos::TEXTO,
+        border: Border {
+            color: if seleccionado { Color { a: 0.5, ..estilos::ACENTO } } else { Color::TRANSPARENT },
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+// --------------------------------------------------
+// Panel lateral
+// --------------------------------------------------
+
+fn panel_lateral(estado: &Estado) -> Element<'_, Message> {
+    let contenido = match estado.modo_formulario {
+        ModoFormulario::ConfirmarEliminacion => confirmar_eliminacion(estado),
+        ModoFormulario::Nuevo | ModoFormulario::Editar(_) => formulario(estado),
+    };
+
+    container(contenido)
+        .width(Length::Fixed(320.0))
+        .height(Length::Fill)
+        .padding(20)
+        .style(estilos::estilo_tarjeta)
+        .into()
+}
+
+fn campo_formulario<'a>(nombre: &'a str, contenido: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    column![
+        text(nombre.to_uppercase()).size(11).font(estilos::negrita()).color(estilos::TEXTO_TENUE),
+        contenido.into(),
+    ]
+    .spacing(6)
+    .into()
+}
+
+fn selector_formulario<'a, T, L, V>(
+    opciones: L,
+    seleccion: Option<V>,
+    al_elegir: impl Fn(T) -> Message + 'a,
+) -> pick_list::PickList<'a, T, L, V, Message>
+where
+    T: ToString + PartialEq + Clone + 'a,
+    L: std::borrow::Borrow<[T]> + 'a,
+    V: std::borrow::Borrow<T> + 'a,
+{
+    pick_list(opciones, seleccion, al_elegir)
+        .text_size(14)
+        .padding(10)
+        .width(Length::Fill)
+        .style(estilos::estilo_selector)
+        .menu_style(estilos::estilo_menu_selector)
+}
+
+fn boton_ancho<'a>(contenido: impl Into<Element<'a, Message>>) -> button::Button<'a, Message> {
+    button(container(contenido).center_x(Length::Fill))
+        .width(Length::Fill)
+        .padding(11)
+}
+
+fn formulario(estado: &Estado) -> Element<'_, Message> {
+    let editando = matches!(estado.modo_formulario, ModoFormulario::Editar(_));
+    let enviar = if editando { Message::GuardarEdicion } else { Message::Agregar };
+
+    let anios = anios_alrededor(estado.anio_fecha as i32)
+        .into_iter()
+        .filter_map(|anio| u32::try_from(anio).ok())
+        .collect::<Vec<_>>();
+
+    let titulo = text(if editando { "Editar gasto" } else { "Nuevo gasto" })
+        .size(18)
+        .font(estilos::negrita())
+        .color(estilos::TEXTO);
+
+    let monto = container(
+        row![
+            text("$").size(24).color(estilos::TEXTO_TENUE),
+            text_input("0", &estado.monto)
+                .on_input(Message::MontoCambiado)
+                .on_submit(enviar.clone())
+                .size(24)
+                .padding([8, 0])
+                .style(estilos::estilo_campo_sin_borde),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([2, 14])
+    .style(|_theme| container::Style {
+        background: Some(Background::Color(estilos::CAMPO)),
+        border: Border { color: estilos::ACENTO, width: 2.0, radius: 8.0.into() },
+        ..Default::default()
+    });
+
+    let descripcion = text_input("Ej.: Supermercado", &estado.descripcion)
+        .on_input(Message::DescripcionCambiada)
+        .on_submit(enviar.clone())
+        .size(14)
+        .padding(10)
+        .style(estilos::estilo_campo);
+
+    let fecha = row![
+        selector_formulario(DIAS, Some(estado.dia), Message::DiaSeleccionado).width(Length::Fixed(64.0)),
+        selector_formulario(MESES, nombre_mes(estado.mes_fecha), |mes: &str| {
+            Message::MesFechaSeleccionado(mes.to_string())
+        }),
+        selector_formulario(anios, Some(estado.anio_fecha), Message::AnioSeleccionado).width(Length::Fixed(84.0)),
+    ]
+    .spacing(8);
+
+    let categoria = selector_formulario(
+        estado.categorias.as_slice(),
+        estado.categoria.as_ref(),
+        Message::CategoriaSeleccionada,
+    )
+    .placeholder("Elegí una categoría");
+
+    let persona = selector_formulario(
+        estado.personas.as_slice(),
+        estado.persona.as_ref(),
+        Message::PersonaSeleccionada,
+    )
+    .placeholder("Elegí una persona");
+
+    let mut contenido = column![
+        titulo,
+        campo_formulario("Monto", monto),
+        campo_formulario("Descripción", descripcion),
+        campo_formulario("Fecha", fecha),
+        campo_formulario("Categoría", categoria),
+        campo_formulario("Persona", persona),
+    ]
+    .spacing(16)
+    .height(Length::Fill);
+
+    let recientes = categorias_recientes(estado);
+
+    if !recientes.is_empty() {
+        let mut chips = row![text("Recientes:").size(12).color(estilos::TEXTO_TENUE)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+
+        for categoria in recientes {
+            chips = chips.push(
+                button(text(&categoria.nombre).size(12))
+                    .padding([3, 10])
+                    .on_press(Message::CategoriaSeleccionada(categoria.clone()))
+                    .style(estilos::estilo_chip),
+            );
         }
 
-        ModoFormulario::ConfirmarEliminacion => confirmar_eliminacion(estado),
+        contenido = contenido.push(chips.wrap().vertical_spacing(6));
+    }
 
-        ModoFormulario::Cerrado => {
-            let selector_mes = pick_list(
-                MESES,
-                nombre_mes(estado.mes),
-                |mes| Message::MesSeleccionado(mes.to_string()),
-            )
-            .width(Length::Fixed(165.0))
-            .text_size(24)
-            .style(|_theme, _status| pick_list::Style {
-                text_color: estilos::GASTOS_TEXTO_MES,
-                background: Background::Color(Color::TRANSPARENT),
-                border: Border::default(),
-                placeholder_color: estilos::GASTOS_TEXTO_MES,
-                handle_color: estilos::GASTOS_TEXTO_MES,
-            })
-            .menu_style(estilos::estilo_menu_selector);
+    if let Some(error) = &estado.error {
+        contenido = contenido.push(text(error).size(13).color(estilos::TEXTO_ERROR));
+    }
 
-            let botones = if estado.gasto_seleccionado.is_some() {
-                row![
-                    button("Editar")
-                        .on_press(Message::EditarGasto)
-                        .style(estilos::estilo_boton_gastos),
-
-                    button("Eliminar")
-                        .on_press(Message::SolicitarEliminarGasto)
-                        .style(estilos::estilo_boton_gastos),
-
-                    button("Cancelar selección")
-                        .on_press(Message::DeseleccionarGasto)
-                        .style(estilos::estilo_boton_gastos),
-                ]
-                .spacing(10)
-            } else {
-                row![
-                    button("+ Agregar Gasto")
-                        .on_press(Message::MostrarFormulario)
-                        .style(estilos::estilo_boton_gastos),
-                ]
-            };
-
-            let mut contenido = column![
-                selector_mes,
-
-                container(
-                    responsive(move |tamano| tabla_gastos(estado, tamano.width))
-                        .width(Length::Fill)
-                        .height(Length::Fill),
-                )
-                .width(Length::Fill)
-                .height(Length::Fill)
-                    .padding(10)
-                    .style(|_theme| container::Style {
-                        background: Some(
-                            Background::Color(
-                                estilos::FONDO_TABLA_GASTOS
-                            )
-                        ),
-                        border: Border {
-                            color: estilos::BORDE_TABLA_GASTOS,
-                            width: 1.0,
-                            radius: 14.0.into(),
-                        },
-                        ..Default::default()
-                    }),
-
-                container(botones)
-                    .width(Length::Shrink)
-                    .padding(10)
-                    .style(|_theme| container::Style {
-                        background: Some(
-                            Background::Color(
-                                estilos::FONDO_BOTONES_GASTOS
-                            )
-                        ),
-                        border: Border {
-                            color: estilos::BORDE_BOTONES_GASTOS,
-                            width: 1.0,
-                            radius: 14.0.into(),
-                        },
-                        ..Default::default()
-                    }),
+    let principal = if editando {
+        boton_ancho(text("Guardar cambios").size(14).font(estilos::negrita()))
+    } else {
+        boton_ancho(
+            row![
+                iconos::icono(iconos::AGREGAR, 16.0, estilos::CAMPO),
+                text("Agregar gasto").size(14).font(estilos::negrita()),
             ]
-            .spacing(20)
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+    };
+
+    contenido
+        .push(Space::new().height(Length::Fill))
+        .push(
+            column![
+                principal.on_press(enviar).style(estilos::estilo_boton_primario),
+                boton_ancho(text(if editando { "Cancelar edición" } else { "Limpiar" }).size(14))
+                    .padding(8)
+                    .on_press(Message::Limpiar)
+                    .style(estilos::estilo_boton_fantasma),
+            ]
+            .spacing(6),
+        )
+        .into()
+}
+
+fn confirmar_eliminacion(estado: &Estado) -> Element<'_, Message> {
+    let gasto = estado
+        .gasto_seleccionado
+        .and_then(|id| estado.gastos.iter().find(|gasto| gasto.id == id));
+
+    let detalle: Element<'_, Message> = match gasto {
+        Some(gasto) => column![
+            text(&gasto.descripcion).size(14).font(estilos::negrita()).color(estilos::TEXTO),
+            text(formatear_monto(gasto.monto)).size(22).font(estilos::negrita()).color(estilos::TEXTO),
+            text(format!("{} · {} · {}", gasto.fecha.replace('-', "/"), gasto.persona, gasto.categoria))
+                .size(12)
+                .color(estilos::TEXTO_TENUE),
+        ]
+        .spacing(6)
+        .into(),
+        None => text("El gasto seleccionado").size(14).color(estilos::TEXTO).into(),
+    };
+
+    let mut contenido = column![
+        text("¿Eliminar este gasto?").size(18).font(estilos::negrita()).color(estilos::TEXTO),
+        container(detalle)
+            .padding(14)
             .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center);
+            .style(|_theme| container::Style {
+                background: Some(Background::Color(estilos::CAMPO)),
+                border: Border { color: estilos::BORDE, width: 1.0, radius: 8.0.into() },
+                ..Default::default()
+            }),
+        text("Esta acción no se puede deshacer.").size(13).color(estilos::TEXTO_SUAVE),
+    ]
+    .spacing(16)
+    .height(Length::Fill);
 
-            if let Some(error) = &estado.error {
-                contenido = contenido.push(text(error).color(estilos::TEXTO_ERROR));
-            }
+    if let Some(error) = &estado.error {
+        contenido = contenido.push(text(error).size(13).color(estilos::TEXTO_ERROR));
+    }
 
-            container(contenido)
-                .padding(30)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(|_theme| container::Style {
-                    background: Some(
-                        Background::Color(estilos::FONDO_GASTOS)
-                    ),
-                    ..Default::default()
-                })
-                .into()
+    contenido
+        .push(Space::new().height(Length::Fill))
+        .push(
+            column![
+                boton_ancho(text("Sí, eliminar").size(14).font(estilos::negrita()))
+                    .on_press(Message::ConfirmarEliminarGasto)
+                    .style(estilos::estilo_boton_peligro),
+                boton_ancho(text("Cancelar").size(14))
+                    .padding(10)
+                    .on_press(Message::CancelarEliminarGasto)
+                    .style(estilos::estilo_boton_secundario),
+            ]
+            .spacing(8),
+        )
+        .into()
+}
+
+/// Hasta tres categorías distintas, de los gastos más recientes.
+fn categorias_recientes(estado: &Estado) -> Vec<&Categoria> {
+    let mut gastos: Vec<(&GastoDetalle, NaiveDate)> = estado
+        .gastos
+        .iter()
+        .filter_map(|gasto| Some((gasto, NaiveDate::parse_from_str(&gasto.fecha, "%d-%m-%Y").ok()?)))
+        .collect();
+
+    gastos.sort_by(|(gasto_a, fecha_a), (gasto_b, fecha_b)| {
+        fecha_b.cmp(fecha_a).then(gasto_b.id.cmp(&gasto_a.id))
+    });
+
+    let mut recientes: Vec<&Categoria> = Vec::new();
+
+    for (gasto, _) in gastos {
+        if recientes.len() == 3 {
+            break;
+        }
+
+        if let Some(categoria) = estado.categorias.iter().find(|item| item.nombre == gasto.categoria)
+            && !recientes.contains(&categoria)
+        {
+            recientes.push(categoria);
         }
     }
+
+    recientes
 }
 
 fn validar(estado: &Estado) -> Result<f64, String> {
@@ -942,287 +1330,6 @@ pub fn cargar_gastos() -> Result<Vec<GastoDetalle>, String> {
         .map_err(|error| error.to_string())
 }
 
-// Bajo este ancho, los metadatos pasan a una segunda línea para preservar legibilidad.
-const ANCHO_TABLA_COMPACTA: f32 = 680.0;
-
-fn confirmar_eliminacion(estado: &Estado) -> Element<'_, Message> {
-    let detalle = estado
-        .gasto_seleccionado
-        .and_then(|id| estado.gastos.iter().find(|gasto| gasto.id == id))
-        .map(|gasto| {
-            format!(
-                "{} · {} · {}",
-                gasto.descripcion,
-                formatear_monto(gasto.monto),
-                gasto.fecha,
-            )
-        })
-        .unwrap_or_else(|| "el gasto seleccionado".to_string());
-
-    let mensaje_error = text(estado.error.as_deref().unwrap_or_default())
-        .color(estilos::TEXTO_ERROR);
-
-    container(
-        column![
-            text("¿Eliminar este gasto?").size(28),
-            text(detalle).size(18),
-            text("Esta acción no se puede deshacer."),
-            mensaje_error,
-            row![
-                button("Cancelar")
-                    .on_press(Message::CancelarEliminarGasto)
-                    .style(estilos::estilo_boton_gastos),
-                button("Sí, eliminar")
-                    .on_press(Message::ConfirmarEliminarGasto)
-                    .style(estilos::estilo_boton_gastos),
-            ]
-            .spacing(12),
-        ]
-        .spacing(18),
-    )
-    .width(Length::Fixed(500.0))
-    .padding(30)
-    .style(|_theme| container::Style {
-        background: Some(Background::Color(estilos::FONDO_TABLA_GASTOS)),
-        border: Border {
-            color: estilos::BORDE_TABLA_GASTOS,
-            width: 1.0,
-            radius: 14.0.into(),
-        },
-        ..Default::default()
-    })
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .center_x(Length::Fill)
-    .center_y(Length::Fill)
-    .style(|_theme| container::Style {
-        background: Some(Background::Color(estilos::FONDO_GASTOS)),
-        ..Default::default()
-    })
-    .into()
-}
-
-fn tabla_gastos<'a>(estado: &'a Estado, ancho_disponible: f32) -> Element<'a, Message> {
-    let mut indices: Vec<(usize, NaiveDate)> = estado
-        .gastos
-        .iter()
-        .enumerate()
-        .filter_map(|(indice, gasto)| {
-            let fecha = NaiveDate::parse_from_str(&gasto.fecha, "%d-%m-%Y").ok()?;
-
-            if fecha.month() == estado.mes && fecha.year() as u32 == estado.anio {
-                Some((indice, fecha))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    indices.sort_by(|(indice_a, fecha_a), (indice_b, fecha_b)| {
-        let gasto_a = &estado.gastos[*indice_a];
-        let gasto_b = &estado.gastos[*indice_b];
-
-        let orden = match estado.columna_orden {
-            ColumnaOrden::Descripcion => gasto_a.descripcion.cmp(&gasto_b.descripcion),
-
-            ColumnaOrden::Monto => gasto_a
-                .monto
-                .partial_cmp(&gasto_b.monto)
-                .unwrap_or(std::cmp::Ordering::Equal),
-
-            ColumnaOrden::Persona => gasto_a.persona.cmp(&gasto_b.persona),
-
-            ColumnaOrden::Categoria => gasto_a.categoria.cmp(&gasto_b.categoria),
-
-            ColumnaOrden::Fecha => fecha_a.cmp(fecha_b),
-        };
-
-        match estado.direccion_orden {
-            DireccionOrden::Ascendente => orden,
-            DireccionOrden::Descendente => orden.reverse(),
-        }
-    });
-
-    let vista_compacta = ancho_disponible < ANCHO_TABLA_COMPACTA;
-
-    let encabezado: Element<'a, Message> = if vista_compacta {
-        column![
-            row![
-                button(
-                    text(titulo_columna(
-                        "Descripcion",
-                        ColumnaOrden::Descripcion,
-                        estado,
-                    ))
-                    .align_x(Alignment::Center)
-                )
-                .on_press(Message::OrdenarPor(ColumnaOrden::Descripcion))
-                .width(Length::Fill)
-                .style(estilo_encabezado),
-                button(
-                    text(titulo_columna("Monto", ColumnaOrden::Monto, estado))
-                        .align_x(Alignment::Center)
-                )
-                .on_press(Message::OrdenarPor(ColumnaOrden::Monto))
-                .width(Length::Fixed(120.0))
-                .style(estilo_encabezado),
-            ]
-            .spacing(4),
-            text("Fecha · Persona · Categoria")
-                .size(14)
-                .color(estilos::GASTOS_TEXTO_CABEZA_TABLA)
-                .align_x(Alignment::Center),
-        ]
-        .spacing(4)
-        .into()
-    } else {
-        row![
-            button(
-                text(titulo_columna(
-                    "Descripcion",
-                    ColumnaOrden::Descripcion,
-                    estado,
-                ))
-                .align_x(Alignment::Center)
-            )
-            .on_press(Message::OrdenarPor(ColumnaOrden::Descripcion))
-            .width(Length::FillPortion(3))
-            .style(estilo_encabezado),
-            button(
-                text(titulo_columna("Monto", ColumnaOrden::Monto, estado,))
-                    .align_x(Alignment::Center)
-            )
-            .on_press(Message::OrdenarPor(ColumnaOrden::Monto))
-            .width(Length::FillPortion(1))
-            .style(estilo_encabezado),
-            button(
-                text(titulo_columna("Persona", ColumnaOrden::Persona, estado,))
-                    .align_x(Alignment::Center)
-            )
-            .on_press(Message::OrdenarPor(ColumnaOrden::Persona))
-            .width(Length::FillPortion(1))
-            .style(estilo_encabezado),
-            button(
-                text(titulo_columna("Categoria", ColumnaOrden::Categoria, estado,))
-                    .align_x(Alignment::Center)
-            )
-            .on_press(Message::OrdenarPor(ColumnaOrden::Categoria))
-            .width(Length::FillPortion(1))
-            .style(estilo_encabezado),
-            button(
-                text(titulo_columna("Fecha", ColumnaOrden::Fecha, estado,))
-                    .align_x(Alignment::Center)
-            )
-            .on_press(Message::OrdenarPor(ColumnaOrden::Fecha))
-            .width(Length::FillPortion(1))
-            .style(estilo_encabezado),
-        ]
-        .spacing(4)
-        .into()
-    };
-
-    let mut filas = column![].spacing(5);
-
-    for (indice, _) in indices {
-        let gasto = &estado.gastos[indice];
-
-        let seleccionado = estado.gasto_seleccionado == Some(gasto.id);
-
-        let fila: Element<'a, Message> = if vista_compacta {
-            let detalles = format!("{} · {} · {}", gasto.fecha, gasto.persona, gasto.categoria);
-
-            button(
-                column![
-                    row![
-                        text(&gasto.descripcion)
-                            .width(Length::Fill)
-                            .align_x(Alignment::Start),
-                        text(formatear_monto(gasto.monto))
-                            .width(Length::Fixed(120.0))
-                            .align_x(Alignment::Center),
-                    ]
-                    .spacing(5),
-                    text(detalles)
-                        .size(14)
-                        .width(Length::Fill)
-                        .align_x(Alignment::Center),
-                ]
-                .spacing(4)
-                .padding([7, 0]),
-            )
-            .on_press(Message::GastoSeleccionado(gasto.id))
-            .style(move |_theme, _status| estilo_fila_gasto(seleccionado))
-            .into()
-        } else {
-            button(
-                row![
-                    text(&gasto.descripcion)
-                        .width(Length::FillPortion(3))
-                        .align_x(Alignment::Center),
-                    text(formatear_monto(gasto.monto))
-                        .width(Length::FillPortion(1))
-                        .align_x(Alignment::Center),
-                    text(&gasto.persona)
-                        .width(Length::FillPortion(1))
-                        .align_x(Alignment::Center),
-                    text(&gasto.categoria)
-                        .width(Length::FillPortion(1))
-                        .align_x(Alignment::Center),
-                    text(&gasto.fecha)
-                        .width(Length::FillPortion(1))
-                        .align_x(Alignment::Center),
-                ]
-                .spacing(5)
-                .height(Length::Fixed(36.0)),
-            )
-            .on_press(Message::GastoSeleccionado(gasto.id))
-            .style(move |_theme, _status| estilo_fila_gasto(seleccionado))
-            .into()
-        };
-
-        filas = filas.push(fila);
-    }
-
-    container(
-        column![
-            container(encabezado)
-                .width(Length::Fill)
-                .padding([8, 10])
-                .style(|_theme| container::Style {
-                    background: Some(Background::Color(estilos::FONDO_TABLA_GASTOS)),
-                    ..Default::default()
-                }),
-            scrollable(filas).height(Length::Fill),
-        ]
-            .spacing(6)
-            .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
-}
-
-fn titulo_columna(
-    nombre: &str,
-    columna: ColumnaOrden,
-    estado: &Estado,
-) -> String {
-    if estado.columna_orden == columna {
-        match estado.direccion_orden {
-            DireccionOrden::Ascendente => {
-                format!("{} ↑", nombre)
-            }
-
-            DireccionOrden::Descendente => {
-                format!("{} ↓", nombre)
-            }
-        }
-    } else {
-        nombre.to_string()
-    }
-}
-
 fn reiniciar_formulario(estado: &mut Estado) {
     let hoy = Local::now().date_naive();
 
@@ -1249,45 +1356,63 @@ fn reiniciar_formulario(estado: &mut Estado) {
             .cloned();
 }
 
-fn estilo_encabezado(
-    _theme: &Theme,
-    _status: button::Status,
-) -> button::Style {
-    button::Style {
-        background: Some(Background::Color(estilos::BORDE_TABLA_GASTOS)),
-        text_color: estilos::GASTOS_TEXTO_CABEZA_TABLA,
-        border: Border {
-            color: estilos::BORDE_TABLA_GASTOS,
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        ..Default::default()
-    }
-}
-
-fn estilo_fila_gasto(seleccionado: bool) -> button::Style {
-    if seleccionado {
-        button::Style {
-            background: Some(Background::Color(estilos::FONDO_FILA_SELECCIONADA)),
-            text_color: estilos::TEXTO_FILA_SELECCIONADA,
-            ..Default::default()
-        }
-    } else {
-        button::Style {
-            background: Some(Background::Color(estilos::FONDO_TABLA_GASTOS)),
-            text_color: estilos::GASTOS_TEXTO_TABLA,
-            ..Default::default()
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        monto_editable, parsear_monto, reiniciar_formulario, ultimo_dia_del_mes, update, validar,
-        Estado, Message, ModoFormulario,
+        gastos_visibles, monto_editable, parsear_monto, reiniciar_formulario, ultimo_dia_del_mes, update,
+        validar, Estado, Message, ModoFormulario, TODAS_LAS_PERSONAS,
     };
-    use crate::models::{Categoria, Persona};
+    use crate::models::{Categoria, GastoDetalle, Persona};
+
+    fn gasto(id: i32, descripcion: &str, fecha: &str, persona: &str) -> GastoDetalle {
+        GastoDetalle {
+            id,
+            descripcion: descripcion.to_string(),
+            monto: 100.0,
+            fecha: fecha.to_string(),
+            categoria: "Supermercado".to_string(),
+            persona: persona.to_string(),
+        }
+    }
+
+    #[test]
+    fn busca_y_filtra_solo_dentro_del_periodo() {
+        let mut estado = Estado {
+            mes: 12,
+            anio: 2026,
+            gastos: vec![
+                gasto(1, "Verdulería", "02-12-2026", "Lucía"),
+                gasto(2, "Farmacia", "05-12-2026", "Martín"),
+                gasto(3, "Verdulería", "05-11-2026", "Lucía"),
+            ],
+            ..Estado::default()
+        };
+
+        let ids = |estado: &Estado| gastos_visibles(estado).0.iter().map(|gasto| gasto.id).collect::<Vec<_>>();
+        assert_eq!(gastos_visibles(&estado).1, 2);
+        assert_eq!(ids(&estado), vec![2, 1]);
+
+        let _ = update(&mut estado, Message::BusquedaCambiada("  VERDU ".to_string()));
+        assert_eq!(ids(&estado), vec![1]);
+
+        let _ = update(&mut estado, Message::BusquedaCambiada(String::new()));
+        let _ = update(&mut estado, Message::FiltroPersonaSeleccionado("Martín".to_string()));
+        assert_eq!(ids(&estado), vec![2]);
+
+        let _ = update(&mut estado, Message::FiltroPersonaSeleccionado(TODAS_LAS_PERSONAS.to_string()));
+        assert_eq!(estado.filtro_persona, None);
+    }
+
+    #[test]
+    fn las_flechas_cambian_el_periodo_y_descartan_la_seleccion() {
+        let mut estado = Estado { mes: 1, anio: 2027, gasto_seleccionado: Some(4), ..Estado::default() };
+
+        let _ = update(&mut estado, Message::PeriodoAnterior);
+        assert_eq!((estado.mes, estado.anio, estado.gasto_seleccionado), (12, 2026, None));
+
+        let _ = update(&mut estado, Message::PeriodoSiguiente);
+        assert_eq!((estado.mes, estado.anio), (1, 2027));
+    }
 
     #[test]
     fn acepta_montos_en_formato_local() {
@@ -1341,7 +1466,7 @@ mod tests {
 
         let _ = update(&mut estado, Message::GastoEliminado(Ok(())));
 
-        assert!(matches!(estado.modo_formulario, ModoFormulario::Cerrado));
+        assert!(matches!(estado.modo_formulario, ModoFormulario::Nuevo));
         assert_eq!(estado.gasto_seleccionado, None);
     }
 
