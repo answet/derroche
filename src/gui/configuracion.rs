@@ -3,7 +3,8 @@ use iced::widget::{button, column, container, pick_list, row, scrollable, text, 
 
 use iced::{Alignment, Background, Border, Element, Length, Task};
 
-use crate::models::{Categoria, Configuracion, Persona};
+use crate::models::{Categoria, Configuracion, Persona, Recurrente};
+use crate::formato::formatear_monto;
 use crate::formato::{anios_alrededor, nombre_mes, numero_mes, MESES};
 
 use std::path::{Path, PathBuf};
@@ -16,6 +17,28 @@ use crate::repository::{CATEGORIA_SIN_CATEGORIA_ID, PERSONA_GENERAL_ID};
 pub enum EliminacionPendiente {
     Categoria(Categoria),
     Persona(Persona),
+    Recurrente(Recurrente),
+}
+
+/// Formulario de alta de un gasto recurrente.
+pub struct NuevoRecurrente {
+    pub descripcion: String,
+    pub monto: String,
+    pub dia: u32,
+    pub categoria: Option<Categoria>,
+    pub persona: Option<Persona>,
+}
+
+impl Default for NuevoRecurrente {
+    fn default() -> Self {
+        Self {
+            descripcion: String::new(),
+            monto: String::new(),
+            dia: 1,
+            categoria: None,
+            persona: None,
+        }
+    }
 }
 
 pub struct Estado {
@@ -36,6 +59,10 @@ pub struct Estado {
     pub error: Option<String>,
 
     pub datos: Datos,
+
+    pub recurrentes: Vec<Recurrente>,
+    pub nuevo_recurrente: NuevoRecurrente,
+    pub error_recurrentes: Option<String>,
 }
 
 /// Exportación, importación y copias de seguridad.
@@ -74,6 +101,10 @@ impl Default for Estado {
             error: None,
 
             datos: Datos::default(),
+
+            recurrentes: Vec::new(),
+            nuevo_recurrente: NuevoRecurrente::default(),
+            error_recurrentes: None,
         }
     }
 }
@@ -127,6 +158,32 @@ pub enum Message {
     OperacionDatos(Result<String, String>),
     /// Resultado de importar o restaurar: `app::update` recarga el resto de las pantallas.
     DatosReemplazados(Result<String, String>),
+
+    CargarRecurrentes,
+    RecurrentesCargados(Result<Vec<Recurrente>, String>),
+    RecurrenteDescripcionCambiada(String),
+    RecurrenteMontoCambiado(String),
+    RecurrenteDiaSeleccionado(u32),
+    RecurrenteCategoriaSeleccionada(Categoria),
+    RecurrentePersonaSeleccionada(Persona),
+    AgregarRecurrente,
+    AlternarRecurrente(i32, bool),
+    SolicitarEliminarRecurrente(i32),
+    EliminarRecurrente(i32),
+    /// `app::update` vuelve a buscar pendientes cuando cambian los recurrentes.
+    RecurrentesCambiados(Result<(), String>),
+}
+
+fn tarea_recurrentes(
+    operacion: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<()> + Send + 'static,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            let conexion = crate::database::conectar_inicializada()?;
+            operacion(&conexion).map_err(|error| error.to_string())
+        },
+        Message::RecurrentesCambiados,
+    )
 }
 
 fn tarea_datos(
@@ -165,7 +222,111 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
             estado.personas = personas;
             estado.error = None;
 
-            Task::done(Message::ListarArchivos)
+            Task::batch([Task::done(Message::ListarArchivos), Task::done(Message::CargarRecurrentes)])
+        }
+
+        Message::CargarRecurrentes => Task::perform(
+            async {
+                let conexion = crate::database::conectar_inicializada()?;
+                crate::repository::obtener_recurrentes(&conexion).map_err(|error| error.to_string())
+            },
+            Message::RecurrentesCargados,
+        ),
+
+        Message::RecurrentesCargados(resultado) => {
+            match resultado {
+                Ok(recurrentes) => estado.recurrentes = recurrentes,
+                Err(error) => estado.error_recurrentes = Some(error),
+            }
+            Task::none()
+        }
+
+        Message::RecurrenteDescripcionCambiada(descripcion) => {
+            estado.nuevo_recurrente.descripcion = descripcion;
+            Task::none()
+        }
+
+        Message::RecurrenteMontoCambiado(monto) => {
+            estado.nuevo_recurrente.monto = monto;
+            Task::none()
+        }
+
+        Message::RecurrenteDiaSeleccionado(dia) => {
+            estado.nuevo_recurrente.dia = dia;
+            Task::none()
+        }
+
+        Message::RecurrenteCategoriaSeleccionada(categoria) => {
+            estado.nuevo_recurrente.categoria = Some(categoria);
+            Task::none()
+        }
+
+        Message::RecurrentePersonaSeleccionada(persona) => {
+            estado.nuevo_recurrente.persona = Some(persona);
+            Task::none()
+        }
+
+        Message::AgregarRecurrente => {
+            let nuevo = &estado.nuevo_recurrente;
+            let descripcion = nuevo.descripcion.trim().to_string();
+
+            if descripcion.is_empty() {
+                estado.error_recurrentes = Some("La descripción es obligatoria".to_string());
+                return Task::none();
+            }
+
+            let Some(monto) = super::gastos::parsear_monto(&nuevo.monto).ok().filter(|monto| *monto > 0.0) else {
+                estado.error_recurrentes = Some("El monto debe ser un número mayor a 0".to_string());
+                return Task::none();
+            };
+
+            let dia = nuevo.dia;
+            let categoria_id = nuevo.categoria.as_ref().map_or(CATEGORIA_SIN_CATEGORIA_ID, |categoria| categoria.id);
+            let persona_id = nuevo.persona.as_ref().map_or(PERSONA_GENERAL_ID, |persona| persona.id);
+            let hoy = Local::now().date_naive();
+
+            tarea_recurrentes(move |conexion| {
+                crate::repository::agregar_recurrente(
+                    conexion,
+                    &descripcion,
+                    monto,
+                    dia,
+                    categoria_id,
+                    persona_id,
+                    (hoy.month(), hoy.year()),
+                )
+            })
+        }
+
+        Message::AlternarRecurrente(id, activo) => {
+            let hoy = Local::now().date_naive();
+            tarea_recurrentes(move |conexion| crate::repository::cambiar_activo_recurrente(conexion, id, activo, hoy))
+        }
+
+        Message::SolicitarEliminarRecurrente(id) => {
+            estado.eliminacion_pendiente = estado
+                .recurrentes
+                .iter()
+                .find(|recurrente| recurrente.id == id)
+                .cloned()
+                .map(EliminacionPendiente::Recurrente);
+            Task::none()
+        }
+
+        Message::EliminarRecurrente(id) => {
+            tarea_recurrentes(move |conexion| crate::repository::eliminar_recurrente(conexion, id))
+        }
+
+        Message::RecurrentesCambiados(resultado) => {
+            match resultado {
+                Ok(()) => {
+                    estado.error_recurrentes = None;
+                    estado.nuevo_recurrente.descripcion.clear();
+                    estado.nuevo_recurrente.monto.clear();
+                }
+                Err(error) => estado.error_recurrentes = Some(error),
+            }
+            Task::done(Message::CargarRecurrentes)
         }
 
         Message::ListarArchivos => Task::perform(
@@ -338,6 +499,9 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
                 }
                 Some(EliminacionPendiente::Persona(persona)) => {
                     Message::EliminarPersona(persona.id)
+                }
+                Some(EliminacionPendiente::Recurrente(recurrente)) => {
+                    Message::EliminarRecurrente(recurrente.id)
                 }
                 None => return Task::none(),
             };
@@ -620,6 +784,7 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
             )
             .center_x(Length::Fill),
         )
+        .push(seccion_recurrentes(estado))
         .push(seccion_datos(estado))
         .push(
             container(actualizaciones)
@@ -644,15 +809,22 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
         ))
     } else {
         estado.eliminacion_pendiente.as_ref().map(|eliminacion| {
-            let (tipo, nombre) = match eliminacion {
-                EliminacionPendiente::Categoria(categoria) => ("categoría", &categoria.nombre),
-                EliminacionPendiente::Persona(persona) => ("persona", &persona.nombre),
+            let (tipo, nombre, consecuencia) = match eliminacion {
+                EliminacionPendiente::Categoria(categoria) => ("categoría", &categoria.nombre, ""),
+                EliminacionPendiente::Persona(persona) => ("persona", &persona.nombre, ""),
+                EliminacionPendiente::Recurrente(recurrente) => (
+                    "gasto recurrente",
+                    &recurrente.descripcion,
+                    " Los gastos ya cargados se conservan.",
+                ),
             };
+            let articulo = if matches!(eliminacion, EliminacionPendiente::Recurrente(_)) { "este" } else { "esta" };
+            let articulo_def = if matches!(eliminacion, EliminacionPendiente::Recurrente(_)) { "el" } else { "la" };
 
             (
-                format!("¿Eliminar esta {tipo}?"),
+                format!("¿Eliminar {articulo} {tipo}?"),
                 nombre.clone(),
-                format!("Vas a eliminar la {tipo} \"{nombre}\". Esta acción no se puede deshacer."),
+                format!("Vas a eliminar {articulo_def} {tipo} \"{nombre}\".{consecuencia} Esta acción no se puede deshacer."),
                 "Sí, eliminar",
             )
         })
@@ -726,6 +898,104 @@ fn selector_archivo<'a>(
         })
         .menu_style(estilos::estilo_menu_selector)
         .into()
+}
+
+const DIAS: [u32; 31] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+    11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+    21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+    31,
+];
+
+fn estilo_lista(_theme: &iced::Theme, _status: pick_list::Status) -> pick_list::Style {
+    pick_list::Style {
+        background: Background::Color(estilos::BOTON_CONFIGURACION_LISTA),
+        text_color: estilos::BOTON_CONFIGURACION_LISTA_TEXTO,
+        border: Border::default(),
+        placeholder_color: estilos::BOTON_CONFIGURACION_LISTA_TEXTO,
+        handle_color: estilos::BOTON_CONFIGURACION_LISTA_TEXTO,
+    }
+}
+
+fn seccion_recurrentes(estado: &Estado) -> Element<'_, Message> {
+    let nuevo = &estado.nuevo_recurrente;
+
+    let categoria = nuevo
+        .categoria
+        .as_ref()
+        .or_else(|| estado.categorias.iter().find(|categoria| categoria.id == CATEGORIA_SIN_CATEGORIA_ID));
+    let persona = nuevo
+        .persona
+        .as_ref()
+        .or_else(|| estado.personas.iter().find(|persona| persona.id == PERSONA_GENERAL_ID));
+
+    let alta = row![
+        text_input("Descripción (ej.: Alquiler)", &nuevo.descripcion)
+            .on_input(Message::RecurrenteDescripcionCambiada)
+            .on_submit(Message::AgregarRecurrente)
+            .width(Length::Fixed(220.0)),
+        text_input("Monto", &nuevo.monto)
+            .on_input(Message::RecurrenteMontoCambiado)
+            .on_submit(Message::AgregarRecurrente)
+            .width(Length::Fixed(110.0)),
+        text("Día"),
+        pick_list(DIAS, Some(nuevo.dia), Message::RecurrenteDiaSeleccionado)
+            .style(estilo_lista)
+            .menu_style(estilos::estilo_menu_selector),
+        pick_list(estado.categorias.as_slice(), categoria, Message::RecurrenteCategoriaSeleccionada)
+            .style(estilo_lista)
+            .menu_style(estilos::estilo_menu_selector),
+        pick_list(estado.personas.as_slice(), persona, Message::RecurrentePersonaSeleccionada)
+            .style(estilo_lista)
+            .menu_style(estilos::estilo_menu_selector),
+        button("Agregar")
+            .on_press(Message::AgregarRecurrente)
+            .style(estilos::estilo_boton_configuracion_agregar),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    let mut contenido = column![
+        text("Gastos recurrentes").size(24),
+        text("Se proponen cada mes al abrir la aplicación; vos confirmás cuáles cargar.")
+            .color(estilos::TEXTO_TENUE),
+        alta,
+    ]
+    .spacing(15);
+
+    if let Some(error) = &estado.error_recurrentes {
+        contenido = contenido.push(text(error).color(estilos::TEXTO_ERROR));
+    }
+
+    for recurrente in &estado.recurrentes {
+        let detalle = format!(
+            "{} · día {} · {} · {}{}",
+            formatear_monto(recurrente.monto),
+            recurrente.dia,
+            recurrente.categoria,
+            recurrente.persona,
+            if recurrente.activo { "" } else { " · en pausa" },
+        );
+
+        contenido = contenido.push(
+            row![
+                text(&recurrente.descripcion).width(Length::Fixed(220.0)),
+                text(detalle)
+                    .color(if recurrente.activo { estilos::TEXTO_SUAVE } else { estilos::TEXTO_TENUE })
+                    .width(Length::Fill),
+                button(if recurrente.activo { "Pausar" } else { "Reanudar" })
+                    .on_press(Message::AlternarRecurrente(recurrente.id, !recurrente.activo))
+                    .style(estilos::estilo_boton_configuracion_agregar),
+                button("Eliminar")
+                    .on_press(Message::SolicitarEliminarRecurrente(recurrente.id))
+                    .style(estilos::estilo_boton_configuracion_eliminar),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    contenido.into()
 }
 
 fn seccion_datos(estado: &Estado) -> Element<'_, Message> {

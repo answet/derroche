@@ -1,6 +1,7 @@
 use rusqlite::Connection;
 use chrono::NaiveDate;
-use crate::models::{Categoria, GastoDetalle, Persona, TotalMensual, GastoPorCategoria, GastoPorPersona, Configuracion, IngresoMensual};
+use crate::models::{Categoria, GastoDetalle, Persona, TotalMensual, GastoPorCategoria, GastoPorPersona, Configuracion, IngresoMensual, Recurrente, RecurrentePendiente};
+use crate::formato::{periodo_anterior, periodo_siguiente};
 
 pub const CATEGORIA_SIN_CATEGORIA_ID: i32 = 1;
 pub const PERSONA_GENERAL_ID: i32 = 1;
@@ -51,6 +52,11 @@ pub fn eliminar_categoria(conn: &Connection, id: i32) -> rusqlite::Result<()> {
         SET categoria_id = ?1
         WHERE categoria_id = ?2
         ",
+        (CATEGORIA_SIN_CATEGORIA_ID, id),
+    )?;
+
+    tx.execute(
+        "UPDATE recurrentes SET categoria_id = ?1 WHERE categoria_id = ?2",
         (CATEGORIA_SIN_CATEGORIA_ID, id),
     )?;
 
@@ -109,6 +115,11 @@ pub fn eliminar_persona(conn: &Connection, id: i32) -> rusqlite::Result<()> {
         SET persona_id = ?1
         WHERE persona_id = ?2
         ",
+        (PERSONA_GENERAL_ID, id),
+    )?;
+
+    tx.execute(
+        "UPDATE recurrentes SET persona_id = ?1 WHERE persona_id = ?2",
         (PERSONA_GENERAL_ID, id),
     )?;
 
@@ -552,6 +563,211 @@ pub fn obtener_gastos_por_persona(
     Ok(gastos)
 }
 
+// --------------------------------------------------
+// Gastos recurrentes
+// --------------------------------------------------
+
+/// Cuántos meses atrasados se proponen como máximo por recurrente.
+const MAX_MESES_PENDIENTES: usize = 24;
+
+/// Registra un recurrente que se propone a partir del período `desde`.
+pub fn agregar_recurrente(
+    conn: &Connection,
+    descripcion: &str,
+    monto: f64,
+    dia: u32,
+    categoria_id: i32,
+    persona_id: i32,
+    desde: (u32, i32),
+) -> rusqlite::Result<()> {
+    if !monto.is_finite() || monto <= 0.0 {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "El monto debe ser finito y mayor a cero".to_string(),
+        ));
+    }
+
+    if descripcion.trim().is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "La descripción es obligatoria".to_string(),
+        ));
+    }
+
+    if !(1..=31).contains(&dia) {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "El día debe estar entre 1 y 31".to_string(),
+        ));
+    }
+
+    let (ultimo_mes, ultimo_anio) = periodo_anterior(desde.0, desde.1);
+
+    conn.execute(
+        "
+        INSERT INTO recurrentes
+        (descripcion, monto, dia, categoria_id, persona_id, ultimo_mes, ultimo_anio)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        ",
+        (descripcion.trim(), monto, dia, categoria_id, persona_id, ultimo_mes, ultimo_anio),
+    )?;
+
+    Ok(())
+}
+
+pub fn obtener_recurrentes(conn: &Connection) -> rusqlite::Result<Vec<Recurrente>> {
+    let mut stmt = conn.prepare(
+        "
+        SELECT
+            recurrentes.id, recurrentes.descripcion, recurrentes.monto, recurrentes.dia,
+            recurrentes.categoria_id, categorias.nombre,
+            recurrentes.persona_id, personas.nombre,
+            recurrentes.activo, recurrentes.ultimo_mes, recurrentes.ultimo_anio
+        FROM recurrentes
+        JOIN categorias ON recurrentes.categoria_id = categorias.id
+        JOIN personas ON recurrentes.persona_id = personas.id
+        ORDER BY recurrentes.dia, recurrentes.descripcion
+        ",
+    )?;
+
+    let recurrentes = stmt
+        .query_map([], |row| {
+            Ok(Recurrente {
+                id: row.get(0)?,
+                descripcion: row.get(1)?,
+                monto: row.get(2)?,
+                dia: row.get(3)?,
+                categoria_id: row.get(4)?,
+                categoria: row.get(5)?,
+                persona_id: row.get(6)?,
+                persona: row.get(7)?,
+                activo: row.get(8)?,
+                ultimo_mes: row.get(9)?,
+                ultimo_anio: row.get(10)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    Ok(recurrentes)
+}
+
+/// Pausa o reanuda un recurrente. Al reanudar, los meses en pausa no se proponen.
+pub fn cambiar_activo_recurrente(
+    conn: &Connection,
+    id: i32,
+    activo: bool,
+    hoy: NaiveDate,
+) -> rusqlite::Result<()> {
+    use chrono::Datelike;
+
+    if activo {
+        let (mes, anio) = periodo_anterior(hoy.month(), hoy.year());
+        conn.execute(
+            "
+            UPDATE recurrentes SET activo = 1, ultimo_mes = ?2, ultimo_anio = ?3
+            WHERE id = ?1 AND (ultimo_anio * 12 + ultimo_mes) < (?3 * 12 + ?2)
+            ",
+            (id, mes, anio),
+        )?;
+    }
+
+    conn.execute("UPDATE recurrentes SET activo = ?2 WHERE id = ?1", (id, activo))?;
+
+    Ok(())
+}
+
+pub fn eliminar_recurrente(conn: &Connection, id: i32) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM recurrentes WHERE id = ?1", [id])?;
+
+    Ok(())
+}
+
+/// Los períodos, hasta el de `hoy` inclusive, en que cada recurrente activo
+/// todavía no se cargó ni se omitió.
+pub fn obtener_recurrentes_pendientes(
+    conn: &Connection,
+    hoy: NaiveDate,
+) -> rusqlite::Result<Vec<RecurrentePendiente>> {
+    use chrono::Datelike;
+
+    let actual = (hoy.year(), hoy.month());
+    let mut pendientes = Vec::new();
+
+    for recurrente in obtener_recurrentes(conn)?.into_iter().filter(|recurrente| recurrente.activo) {
+        let mut periodos = Vec::new();
+        let (mut mes, mut anio) = periodo_siguiente(recurrente.ultimo_mes, recurrente.ultimo_anio);
+
+        while (anio, mes) <= actual {
+            periodos.push((mes, anio));
+            (mes, anio) = periodo_siguiente(mes, anio);
+        }
+
+        // Tras mucho tiempo sin abrir la app, solo se proponen los meses más recientes.
+        let omitidos = periodos.len().saturating_sub(MAX_MESES_PENDIENTES);
+
+        pendientes.extend(periodos.into_iter().skip(omitidos).map(|(mes, anio)| RecurrentePendiente {
+            recurrente: recurrente.clone(),
+            mes,
+            anio,
+        }));
+    }
+
+    pendientes.sort_by_key(|pendiente| (pendiente.anio, pendiente.mes, pendiente.recurrente.dia));
+
+    Ok(pendientes)
+}
+
+/// Fecha del recurrente en un período; si el día no existe, el último del mes.
+pub fn fecha_recurrente(dia: u32, mes: u32, anio: i32) -> Option<NaiveDate> {
+    (1..=dia).rev().find_map(|dia| NaiveDate::from_ymd_opt(anio, mes, dia))
+}
+
+/// Carga los pendientes con `Some(monto)` y omite los que tienen `None`.
+/// En ambos casos el período queda resuelto y no se vuelve a proponer.
+pub fn resolver_recurrentes(
+    conn: &Connection,
+    decisiones: &[(RecurrentePendiente, Option<f64>)],
+) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+
+    for (pendiente, monto) in decisiones {
+        let recurrente = &pendiente.recurrente;
+
+        if let Some(monto) = monto {
+            let fecha = fecha_recurrente(recurrente.dia, pendiente.mes, pendiente.anio)
+                .ok_or_else(|| rusqlite::Error::InvalidParameterName("Fecha inválida".to_string()))?
+                .format("%d-%m-%Y")
+                .to_string();
+
+            validar_datos_gasto(*monto, &fecha)?;
+
+            tx.execute(
+                "
+                INSERT INTO gastos
+                (descripcion, monto, fecha, categoria_id, persona_id, recurrente_id)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ",
+                (
+                    &recurrente.descripcion,
+                    monto,
+                    fecha,
+                    recurrente.categoria_id,
+                    recurrente.persona_id,
+                    recurrente.id,
+                ),
+            )?;
+        }
+
+        // Solo avanza: resolver un período viejo no reabre los posteriores.
+        tx.execute(
+            "
+            UPDATE recurrentes SET ultimo_mes = ?2, ultimo_anio = ?3
+            WHERE id = ?1 AND (ultimo_anio * 12 + ultimo_mes) < (?3 * 12 + ?2)
+            ",
+            (recurrente.id, pendiente.mes, pendiente.anio),
+        )?;
+    }
+
+    tx.commit()
+}
+
 pub fn obtener_configuracion(
     conn: &Connection,
 ) -> rusqlite::Result<Configuracion> {
@@ -593,11 +809,14 @@ pub fn actualizar_configuracion(
 #[cfg(test)]
 mod tests {
     use super::{
+        agregar_recurrente, cambiar_activo_recurrente, eliminar_recurrente, obtener_recurrentes,
+        obtener_recurrentes_pendientes, resolver_recurrentes,
         agregar_gasto_en_cuotas, eliminar_compra, repartir_cuotas, total_con_interes,
         agregar_categoria, agregar_gasto, eliminar_categoria, eliminar_ingreso, guardar_ingreso,
         obtener_categorias, obtener_gastos_detalle, obtener_ingresos,
     };
     use crate::models::IngresoMensual;
+    use chrono::NaiveDate;
     use rusqlite::Connection;
 
     fn conexion() -> Connection {
@@ -654,6 +873,69 @@ mod tests {
         assert!(agregar_gasto_en_cuotas(&conexion, "X", 100.0, -5.0, 3, "01-01-2026", 1, 1).is_err());
         assert!(agregar_gasto_en_cuotas(&conexion, "X", 0.01, 0.0, 3, "01-01-2026", 1, 1).is_err());
         assert!(obtener_gastos_detalle(&conexion).unwrap().is_empty());
+    }
+
+    #[test]
+    fn propone_cada_mes_pendiente_hasta_el_actual() {
+        let conexion = conexion();
+        let hoy = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        agregar_recurrente(&conexion, "Alquiler", 500.0, 31, 1, 1, (1, 2026)).unwrap();
+
+        let pendientes = obtener_recurrentes_pendientes(&conexion, hoy).unwrap();
+        let periodos: Vec<_> = pendientes.iter().map(|pendiente| (pendiente.mes, pendiente.anio)).collect();
+        assert_eq!(periodos, vec![(1, 2026), (2, 2026), (3, 2026)]);
+
+        // Enero se carga, febrero con otro monto y marzo se omite.
+        resolver_recurrentes(&conexion, &[
+            (pendientes[0].clone(), Some(500.0)),
+            (pendientes[1].clone(), Some(550.0)),
+            (pendientes[2].clone(), None),
+        ])
+        .unwrap();
+
+        let mut gastos: Vec<_> = obtener_gastos_detalle(&conexion)
+            .unwrap()
+            .into_iter()
+            .map(|gasto| (gasto.fecha, gasto.monto))
+            .collect();
+        gastos.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(gastos, vec![("28-02-2026".to_string(), 550.0), ("31-01-2026".to_string(), 500.0)]);
+
+        assert!(obtener_recurrentes_pendientes(&conexion, hoy).unwrap().is_empty());
+
+        let abril = NaiveDate::from_ymd_opt(2026, 4, 1).unwrap();
+        assert_eq!(obtener_recurrentes_pendientes(&conexion, abril).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn los_recurrentes_en_pausa_no_se_proponen() {
+        let conexion = conexion();
+        let hoy = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        agregar_recurrente(&conexion, "Gimnasio", 30.0, 5, 1, 1, (1, 2026)).unwrap();
+        let id = obtener_recurrentes(&conexion).unwrap()[0].id;
+
+        cambiar_activo_recurrente(&conexion, id, false, hoy).unwrap();
+        assert!(obtener_recurrentes_pendientes(&conexion, hoy).unwrap().is_empty());
+
+        // Al reanudar solo se propone el mes actual.
+        cambiar_activo_recurrente(&conexion, id, true, hoy).unwrap();
+        let pendientes = obtener_recurrentes_pendientes(&conexion, hoy).unwrap();
+        assert_eq!(pendientes.iter().map(|p| (p.mes, p.anio)).collect::<Vec<_>>(), vec![(6, 2026)]);
+
+        eliminar_recurrente(&conexion, id).unwrap();
+        assert!(obtener_recurrentes(&conexion).unwrap().is_empty());
+    }
+
+    #[test]
+    fn eliminar_un_recurrente_conserva_sus_gastos() {
+        let conexion = conexion();
+        let hoy = NaiveDate::from_ymd_opt(2026, 1, 15).unwrap();
+        agregar_recurrente(&conexion, "Luz", 40.0, 10, 1, 1, (1, 2026)).unwrap();
+        let pendientes = obtener_recurrentes_pendientes(&conexion, hoy).unwrap();
+        resolver_recurrentes(&conexion, &[(pendientes[0].clone(), Some(40.0))]).unwrap();
+
+        eliminar_recurrente(&conexion, pendientes[0].recurrente.id).unwrap();
+        assert_eq!(obtener_gastos_detalle(&conexion).unwrap().len(), 1);
     }
 
     #[test]

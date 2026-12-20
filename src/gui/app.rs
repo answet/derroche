@@ -365,6 +365,9 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
                 .filter(|categoria| categorias.contains(categoria));
             estado.gastos.categorias = categorias.clone();
             estado.gastos.completar_seleccion();
+            estado.configuracion.nuevo_recurrente.categoria = estado.configuracion.nuevo_recurrente.categoria
+                .take()
+                .filter(|categoria| categorias.contains(categoria));
             estado.configuracion.categorias = categorias;
             Task::none()
         }
@@ -381,6 +384,9 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
             {
                 estado.gastos.filtro_persona = None;
             }
+            estado.configuracion.nuevo_recurrente.persona = estado.configuracion.nuevo_recurrente.persona
+                .take()
+                .filter(|persona| personas.contains(persona));
             estado.configuracion.personas = personas;
             Task::none()
         }
@@ -515,6 +521,7 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
             Task::batch([
                 Task::done(Message::CargarCategorias),
                 Task::done(Message::CargarPersonas),
+                Task::done(Message::Configuracion(configuracion::Message::CargarRecurrentes)),
                 Task::perform(
                     async { gastos::cargar_gastos() },
                     |resultado| Message::Gastos(gastos::Message::GastosCargados(resultado)),
@@ -648,6 +655,13 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
                     )
                 }
 
+                mensaje @ configuracion::Message::RecurrentesCambiados(_) => {
+                    let exito = matches!(&mensaje, configuracion::Message::RecurrentesCambiados(Ok(())));
+                    let tarea = configuracion::update(&mut estado.configuracion, mensaje).map(Message::Configuracion);
+
+                    if exito { Task::batch([tarea, tarea_cargar_pendientes()]) } else { tarea }
+                }
+
                 // Importar o restaurar cambia gastos, categorías, personas y preferencias.
                 mensaje @ configuracion::Message::DatosReemplazados(_) => {
                     let exito = matches!(&mensaje, configuracion::Message::DatosReemplazados(Ok(_)));
@@ -660,6 +674,7 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
                     Task::batch([
                         tarea,
                         Task::done(Message::MostrarConfiguracion),
+                        tarea_cargar_pendientes(),
                         Task::done(Message::CargarCategorias),
                         Task::done(Message::CargarPersonas),
                         Task::perform(
@@ -698,9 +713,16 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
             estado.analisis.mes = configuracion.mes_default;
             estado.analisis.anio = configuracion.anio_default;
 
-            Task::none()
+            tarea_cargar_pendientes()
         }
     }
+}
+
+fn tarea_cargar_pendientes() -> Task<Message> {
+    Task::perform(
+        async { gastos::cargar_pendientes() },
+        |resultado| Message::Gastos(gastos::Message::PendientesCargados(resultado)),
+    )
 }
 
 fn view(estado: &Estado) -> Element<'_, Message> {

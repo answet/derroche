@@ -5,6 +5,9 @@ Aplicación de escritorio para registrar y analizar gastos personales. Permite o
 ## Funcionalidades
 
 - Alta, edición y eliminación de gastos.
+- Compras en cuotas (2 a 24), con interés opcional: el total se reparte en un gasto por mes y se pueden eliminar todas las cuotas juntas.
+- Gastos recurrentes (alquiler, servicios, suscripciones): cada mes se proponen al abrir la aplicación y se confirma cuáles cargar, con el monto editable.
+- Exportación e importación de gastos en CSV (`;`, compatible con Excel) y copias de seguridad de la base, en la carpeta `Documentos/Derroche`.
 - Registro de descripción, importe, fecha, categoría y persona.
 - Filtrado mensual, búsqueda, filtro por persona y ordenamiento de la lista de gastos.
 - Panel de análisis con total mensual, comparación con el mes anterior, mayor gasto y gráficos de evolución, categorías y personas.

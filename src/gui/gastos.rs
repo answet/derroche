@@ -4,6 +4,7 @@ use iced::widget::{
     column,
     text,
     text_input,
+    checkbox,
     pick_list,
     button,
     container,
@@ -17,7 +18,7 @@ use chrono::{Datelike, NaiveDate, Local};
 use crate::formato::{
     anios_alrededor, formatear_monto, nombre_mes, numero_mes, periodo_anterior, periodo_siguiente, MESES,
 };
-use crate::models::{Categoria, Persona, GastoDetalle};
+use crate::models::{Categoria, Persona, GastoDetalle, RecurrentePendiente};
 use crate::estilos;
 use super::{componentes, iconos};
 
@@ -93,6 +94,23 @@ pub enum Message {
     GastoEditado(Result<(), String>),
 
     OrdenarPor(ColumnaOrden),
+
+    PendientesCargados(Result<Vec<RecurrentePendiente>, String>),
+    PendienteAlternado(usize, bool),
+    PendienteMontoCambiado(usize, String),
+    /// Carga los pendientes marcados y omite el resto.
+    ConfirmarPendientes,
+    /// Cierra el aviso sin decidir: se vuelve a proponer la próxima vez.
+    PosponerPendientes,
+    PendientesResueltos(Result<(), String>),
+}
+
+/// Un gasto recurrente a confirmar, con lo que el usuario eligió.
+#[derive(Debug, Clone)]
+pub struct PendienteEditable {
+    pub pendiente: RecurrentePendiente,
+    pub elegido: bool,
+    pub monto: String,
 }
 
 pub struct Estado {
@@ -130,6 +148,9 @@ pub struct Estado {
     pub cuotas: u32,
     /// Recargo total en porcentaje; vacío equivale a 0.
     pub interes: String,
+
+    pub pendientes: Vec<PendienteEditable>,
+    pub error_pendientes: Option<String>,
 }
 
 impl Estado {
@@ -183,6 +204,9 @@ impl Default for Estado {
 
             cuotas: 1,
             interes: String::new(),
+
+            pendientes: Vec::new(),
+            error_pendientes: None,
         }
     }
 }
@@ -504,6 +528,77 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
                 estado.direccion_orden = DireccionOrden::Ascendente;
             }
         }
+
+        Message::PendientesCargados(resultado) => match resultado {
+            Ok(pendientes) => {
+                estado.error_pendientes = None;
+                estado.pendientes = pendientes
+                    .into_iter()
+                    .map(|pendiente| PendienteEditable {
+                        monto: monto_editable(pendiente.recurrente.monto),
+                        pendiente,
+                        elegido: true,
+                    })
+                    .collect();
+            }
+            Err(error) => estado.error = Some(error),
+        },
+
+        Message::PendienteAlternado(indice, elegido) => {
+            if let Some(pendiente) = estado.pendientes.get_mut(indice) {
+                pendiente.elegido = elegido;
+            }
+        }
+
+        Message::PendienteMontoCambiado(indice, monto) => {
+            if let Some(pendiente) = estado.pendientes.get_mut(indice) {
+                pendiente.monto = monto;
+            }
+        }
+
+        Message::ConfirmarPendientes => {
+            let decisiones = estado
+                .pendientes
+                .iter()
+                .map(|editable| {
+                    let monto = if editable.elegido {
+                        let monto = parsear_monto(&editable.monto)
+                            .ok()
+                            .filter(|monto| *monto > 0.0)
+                            .ok_or_else(|| format!("Monto inválido en \"{}\"", editable.pendiente.recurrente.descripcion))?;
+                        Some(monto)
+                    } else {
+                        None
+                    };
+                    Ok((editable.pendiente.clone(), monto))
+                })
+                .collect::<Result<Vec<_>, String>>();
+
+            match decisiones {
+                Ok(decisiones) => {
+                    estado.error_pendientes = None;
+                    return Task::perform(
+                        async move { resolver_pendientes(decisiones) },
+                        Message::PendientesResueltos,
+                    );
+                }
+                Err(error) => estado.error_pendientes = Some(error),
+            }
+        }
+
+        Message::PosponerPendientes => {
+            estado.pendientes.clear();
+            estado.error_pendientes = None;
+        }
+
+        Message::PendientesResueltos(resultado) => match resultado {
+            Ok(()) => {
+                estado.pendientes.clear();
+                estado.error_pendientes = None;
+                return Task::perform(async { cargar_gastos() }, Message::GastosCargados);
+            }
+            Err(error) => estado.error_pendientes = Some(error),
+        },
 
         Message::DiaSeleccionado(dia) => {
             estado.dia = dia;
@@ -952,6 +1047,7 @@ fn estilo_fila_gasto(seleccionado: bool, par: bool, status: button::Status) -> b
 
 fn panel_lateral(estado: &Estado) -> Element<'_, Message> {
     let contenido = match estado.modo_formulario {
+        _ if !estado.pendientes.is_empty() => confirmar_pendientes(estado),
         ModoFormulario::ConfirmarEliminacion => confirmar_eliminacion(estado),
         ModoFormulario::Nuevo | ModoFormulario::Editar(_) => formulario(estado),
     };
@@ -1154,6 +1250,92 @@ fn formulario(estado: &Estado) -> Element<'_, Message> {
                 boton_ancho(text(if editando { "Cancelar edición" } else { "Limpiar" }).size(14))
                     .padding(8)
                     .on_press(Message::Limpiar)
+                    .style(estilos::estilo_boton_fantasma),
+            ]
+            .spacing(6),
+        )
+        .into()
+}
+
+fn confirmar_pendientes(estado: &Estado) -> Element<'_, Message> {
+    let filas = estado.pendientes.iter().enumerate().map(|(indice, editable)| {
+        let pendiente = &editable.pendiente;
+        let periodo = format!(
+            "{} {} · {}",
+            nombre_mes(pendiente.mes).unwrap_or_default(),
+            pendiente.anio,
+            pendiente.recurrente.categoria
+        );
+
+        container(
+            column![
+                checkbox(editable.elegido)
+                    .label(pendiente.recurrente.descripcion.as_str())
+                    .on_toggle(move |elegido| Message::PendienteAlternado(indice, elegido))
+                    .size(16)
+                    .text_size(14),
+                row![
+                    text(periodo).size(12).color(estilos::TEXTO_TENUE).width(Length::Fill),
+                    container(
+                        row![
+                            text("$").size(13).color(estilos::TEXTO_TENUE),
+                            text_input("0", &editable.monto)
+                                .on_input(move |monto| Message::PendienteMontoCambiado(indice, monto))
+                                .size(13)
+                                .padding([6, 0])
+                                .style(estilos::estilo_campo_sin_borde),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fixed(110.0))
+                    .padding([0, 8])
+                    .style(estilos::estilo_caja_campo),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(6),
+        )
+        .padding(10)
+        .width(Length::Fill)
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(estilos::CAMPO)),
+            border: Border { color: estilos::BORDE, width: 1.0, radius: 8.0.into() },
+            ..Default::default()
+        })
+        .into()
+    });
+
+    let elegidos = estado.pendientes.iter().filter(|editable| editable.elegido).count();
+
+    let mut contenido = column![
+        text("Gastos recurrentes").size(18).font(estilos::negrita()).color(estilos::TEXTO),
+        text("Marcá los que querés cargar. Los que no marques se omiten y no se vuelven a proponer.")
+            .size(13)
+            .color(estilos::TEXTO_SUAVE),
+        scrollable(column(filas).spacing(8)).height(Length::Fill),
+    ]
+    .spacing(14)
+    .height(Length::Fill);
+
+    if let Some(error) = &estado.error_pendientes {
+        contenido = contenido.push(text(error).size(13).color(estilos::TEXTO_ERROR));
+    }
+
+    contenido
+        .push(
+            column![
+                boton_ancho(
+                    text(if elegidos == 0 { "Omitir todos".to_string() } else { format!("Cargar {elegidos} seleccionados") })
+                        .size(14)
+                        .font(estilos::negrita()),
+                )
+                .on_press(Message::ConfirmarPendientes)
+                .style(estilos::estilo_boton_primario),
+                boton_ancho(text("Decidir más tarde").size(14))
+                    .padding(8)
+                    .on_press(Message::PosponerPendientes)
                     .style(estilos::estilo_boton_fantasma),
             ]
             .spacing(6),
@@ -1484,6 +1666,20 @@ fn actualizar_gasto(
     .map_err(|error| error.to_string())
 }
 
+pub fn cargar_pendientes() -> Result<Vec<RecurrentePendiente>, String> {
+    let conexion = crate::database::conectar_inicializada()?;
+
+    crate::repository::obtener_recurrentes_pendientes(&conexion, Local::now().date_naive())
+        .map_err(|error| error.to_string())
+}
+
+fn resolver_pendientes(decisiones: Vec<(RecurrentePendiente, Option<f64>)>) -> Result<(), String> {
+    let conexion = crate::database::conectar_inicializada()?;
+
+    crate::repository::resolver_recurrentes(&conexion, &decisiones)
+        .map_err(|error| error.to_string())
+}
+
 pub fn cargar_gastos() -> Result<Vec<GastoDetalle>, String> {
     let conexion = crate::database::conectar_inicializada()?;
 
@@ -1654,6 +1850,39 @@ mod tests {
         estado.cuotas = 1;
         assert_eq!(super::resumen_cuotas(&estado), None);
         assert_eq!(super::validar_interes(&estado), Ok(0.0));
+    }
+
+    #[test]
+    fn los_pendientes_se_confirman_con_montos_validos() {
+        use crate::models::{Recurrente, RecurrentePendiente};
+
+        let recurrente = Recurrente {
+            id: 1,
+            descripcion: "Alquiler".to_string(),
+            monto: 500.0,
+            dia: 5,
+            categoria_id: 1,
+            categoria: "Sin Categoria".to_string(),
+            persona_id: 1,
+            persona: "General".to_string(),
+            activo: true,
+            ultimo_mes: 11,
+            ultimo_anio: 2026,
+        };
+        let mut estado = Estado::default();
+
+        let _ = update(&mut estado, Message::PendientesCargados(Ok(vec![
+            RecurrentePendiente { recurrente, mes: 12, anio: 2026 },
+        ])));
+        assert_eq!(estado.pendientes[0].monto, "500,00");
+        assert!(estado.pendientes[0].elegido);
+
+        let _ = update(&mut estado, Message::PendienteMontoCambiado(0, "abc".to_string()));
+        let _ = update(&mut estado, Message::ConfirmarPendientes);
+        assert!(estado.error_pendientes.is_some());
+
+        let _ = update(&mut estado, Message::PosponerPendientes);
+        assert!(estado.pendientes.is_empty());
     }
 
     #[test]
