@@ -41,6 +41,14 @@ pub struct TotalMensual {
     pub total: f64,
 }
 
+/// Ingreso cargado en un mes. Rige también los meses siguientes, hasta el próximo cargado.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IngresoMensual {
+    pub mes: u32,
+    pub anio: i32,
+    pub monto: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct GastoPorCategoria {
     pub categoria: String,

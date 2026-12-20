@@ -7,7 +7,7 @@ use iced::border::Radius;
 use super::{gastos, analisis, configuracion};
 
 use crate::estilos;
-use crate::models::{Categoria, Persona, GastoDetalle, TotalMensual, GastoPorCategoria, GastoPorPersona, Configuracion};
+use crate::models::{Categoria, Persona, GastoDetalle, TotalMensual, GastoPorCategoria, GastoPorPersona, Configuracion, IngresoMensual};
 
 const ICONO: &[u8] = include_bytes!("../../assets/icono.png");
 const ICONO_GASTOS: &[u8] = include_bytes!("../../assets/gastos.svg");
@@ -112,10 +112,11 @@ pub enum Message {
     CargarPersonas,
     CategoriasCargadas(Vec<Categoria>),
     PersonasCargadas(Vec<Persona>),
-    DatosAnalisisCargados(u32, i32, f64, f64, Option<GastoDetalle>, Vec<TotalMensual>, Vec<GastoPorCategoria>, Vec<GastoPorPersona>),
+    DatosAnalisisCargados(u32, i32, f64, f64, Option<GastoDetalle>, Vec<TotalMensual>, Vec<GastoPorCategoria>, Vec<GastoPorPersona>, Vec<IngresoMensual>),
 
     ErrorCarga(String),
     ErrorAnalisis(u32, i32, String),
+    IngresoGuardado(u32, i32, Result<(), String>),
 
     CategoriaAgregada,
     PersonaAgregada,
@@ -149,6 +150,7 @@ struct DatosAnalisis {
     totales_mensuales: Vec<TotalMensual>,
     gastos_por_categoria: Vec<GastoPorCategoria>,
     gastos_por_persona: Vec<GastoPorPersona>,
+    ingresos: Vec<IngresoMensual>,
 }
 
 fn cargar_datos_analisis(
@@ -201,6 +203,10 @@ fn cargar_datos_analisis(
         )
         .map_err(|error| error.to_string())?;
 
+    let ingresos =
+        crate::repository::obtener_ingresos(&conexion)
+            .map_err(|error| error.to_string())?;
+
     Ok(DatosAnalisis {
         total_mes,
         total_mes_anterior,
@@ -208,6 +214,7 @@ fn cargar_datos_analisis(
         totales_mensuales,
         gastos_por_categoria,
         gastos_por_persona,
+        ingresos,
     })
 }
 
@@ -255,6 +262,7 @@ fn tarea_cargar_analisis(mes: u32, anio: i32) -> Task<Message> {
                 datos.totales_mensuales,
                 datos.gastos_por_categoria,
                 datos.gastos_por_persona,
+                datos.ingresos,
             ),
 
             Err(error) => Message::ErrorAnalisis(mes, anio, error),
@@ -374,12 +382,58 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
 
             estado.analisis.mes = estado.configuracion.mes_default;
             estado.analisis.anio = estado.configuracion.anio_default;
+            estado.analisis.error_ingreso = None;
 
             tarea_cargar_analisis(estado.analisis.mes, estado.analisis.anio)
         }
 
+        Message::Analisis(mensaje @ analisis::Message::IngresoCambiado(_)) => {
+            analisis::update(&mut estado.analisis, mensaje);
+
+            Task::none()
+        }
+
+        Message::Analisis(analisis::Message::GuardarIngreso) => {
+            let ingreso = match analisis::validar_ingreso(&estado.analisis.ingreso) {
+                Ok(ingreso) => ingreso,
+                Err(error) => {
+                    estado.analisis.error_ingreso = Some(error);
+                    return Task::none();
+                }
+            };
+
+            let (mes, anio) = (estado.analisis.mes, estado.analisis.anio);
+
+            Task::perform(
+                async move {
+                    let conexion = conectar_db()?;
+
+                    match ingreso {
+                        Some(monto) => crate::repository::guardar_ingreso(&conexion, mes, anio, monto),
+                        None => crate::repository::eliminar_ingreso(&conexion, mes, anio),
+                    }
+                    .map_err(|error| error.to_string())
+                },
+                move |resultado| Message::IngresoGuardado(mes, anio, resultado),
+            )
+        }
+
+        Message::IngresoGuardado(mes, anio, resultado) => {
+            match resultado {
+                Ok(()) => tarea_cargar_analisis(estado.analisis.mes, estado.analisis.anio),
+
+                Err(error) => {
+                    if estado.analisis.mes == mes && estado.analisis.anio == anio {
+                        estado.analisis.error_ingreso = Some(error);
+                    }
+
+                    Task::none()
+                }
+            }
+        }
+
         Message::Analisis(mensaje) => {
-            // Todos los mensajes de esta pantalla cambian el período.
+            // El resto de los mensajes de esta pantalla cambia el período.
             analisis::update(
                 &mut estado.analisis,
                 mensaje,
@@ -397,6 +451,7 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
             totales,
             gastos_por_categoria,
             gastos_por_persona,
+            ingresos,
         ) => {
             if estado.analisis.mes != mes || estado.analisis.anio != anio {
                 return Task::none();
@@ -408,6 +463,7 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
             estado.analisis.totales_mensuales = totales;
             estado.analisis.gastos_por_categoria = gastos_por_categoria;
             estado.analisis.gastos_por_persona = gastos_por_persona;
+            estado.analisis.cargar_ingresos(ingresos);
 
             estado.analisis.diferencia_mes = diferencia_porcentual(total, total_anterior);
             estado.analisis.error = None;

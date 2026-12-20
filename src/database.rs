@@ -71,6 +71,13 @@ pub fn inicializar_db(conexion: &Connection) -> rusqlite::Result<()> {
             anio_default INTEGER NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS ingresos (
+            mes INTEGER NOT NULL CHECK(mes BETWEEN 1 AND 12),
+            anio INTEGER NOT NULL,
+            monto REAL NOT NULL CHECK(monto >= 0),
+            PRIMARY KEY (anio, mes)
+        );
+
         CREATE INDEX IF NOT EXISTS idx_gastos_mes_anio
         ON gastos (
             CAST(substr(fecha, 4, 2) AS INTEGER),

@@ -804,7 +804,7 @@ fn validar(estado: &Estado) -> Result<f64, String> {
     Ok(monto)
 }
 
-fn parsear_monto(entrada: &str) -> Result<f64, String> {
+pub(super) fn parsear_monto(entrada: &str) -> Result<f64, String> {
     let entrada = entrada.trim();
 
     // Sin coma, "1.234" se lee como miles, igual que lo muestra `formatear_monto`.
@@ -848,7 +848,7 @@ fn tiene_miles_validos(texto: &str) -> bool {
             .all(|grupo| grupo.len() == 3 && son_digitos(grupo))
 }
 
-fn monto_editable(monto: f64) -> String {
+pub(super) fn monto_editable(monto: f64) -> String {
     format!("{monto:.2}").replace('.', ",")
 }
 

@@ -1,6 +1,6 @@
 use rusqlite::Connection;
 use chrono::NaiveDate;
-use crate::models::{Categoria, GastoDetalle, Persona, TotalMensual, GastoPorCategoria, GastoPorPersona, Configuracion};
+use crate::models::{Categoria, GastoDetalle, Persona, TotalMensual, GastoPorCategoria, GastoPorPersona, Configuracion, IngresoMensual};
 
 pub const CATEGORIA_SIN_CATEGORIA_ID: i32 = 1;
 pub const PERSONA_GENERAL_ID: i32 = 1;
@@ -337,6 +337,56 @@ pub fn obtener_totales_mensuales(
     Ok(totales)
 }
 
+pub fn guardar_ingreso(
+    conn: &Connection,
+    mes: u32,
+    anio: i32,
+    monto: f64,
+) -> rusqlite::Result<()> {
+    if !monto.is_finite() || monto < 0.0 {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "El ingreso debe ser finito y no puede ser negativo".to_string(),
+        ));
+    }
+
+    conn.execute(
+        "
+        INSERT INTO ingresos (mes, anio, monto)
+        VALUES (?1, ?2, ?3)
+        ON CONFLICT (anio, mes) DO UPDATE SET monto = excluded.monto
+        ",
+        (mes, anio, monto),
+    )?;
+
+    Ok(())
+}
+
+pub fn eliminar_ingreso(conn: &Connection, mes: u32, anio: i32) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM ingresos WHERE mes = ?1 AND anio = ?2",
+        (mes, anio),
+    )?;
+
+    Ok(())
+}
+
+/// Ingresos cargados, del más antiguo al más reciente.
+pub fn obtener_ingresos(conn: &Connection) -> rusqlite::Result<Vec<IngresoMensual>> {
+    let mut stmt = conn.prepare("SELECT mes, anio, monto FROM ingresos ORDER BY anio, mes")?;
+
+    let ingresos = stmt
+        .query_map([], |row| {
+            Ok(IngresoMensual {
+                mes: row.get(0)?,
+                anio: row.get(1)?,
+                monto: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    Ok(ingresos)
+}
+
 pub fn obtener_gastos_por_categoria(
     conn: &Connection,
     mes: u32,
@@ -443,7 +493,11 @@ pub fn actualizar_configuracion(
 
 #[cfg(test)]
 mod tests {
-    use super::{agregar_categoria, agregar_gasto, eliminar_categoria, obtener_categorias, obtener_gastos_detalle};
+    use super::{
+        agregar_categoria, agregar_gasto, eliminar_categoria, eliminar_ingreso, guardar_ingreso,
+        obtener_categorias, obtener_gastos_detalle, obtener_ingresos,
+    };
+    use crate::models::IngresoMensual;
     use rusqlite::Connection;
 
     fn conexion() -> Connection {
@@ -459,6 +513,24 @@ mod tests {
         assert!(agregar_gasto(&conexion, "Prueba", f64::NAN, "01-01-2026", 1, 1).is_err());
         assert!(agregar_gasto(&conexion, "Prueba", 10.0, "31-02-2026", 1, 1).is_err());
         assert!(agregar_gasto(&conexion, "Prueba", 10.0, "29-02-2024", 1, 1).is_ok());
+    }
+
+    #[test]
+    fn guarda_un_solo_ingreso_por_mes() {
+        let conexion = conexion();
+        guardar_ingreso(&conexion, 3, 2026, 100.0).unwrap();
+        guardar_ingreso(&conexion, 12, 2025, 80.0).unwrap();
+        guardar_ingreso(&conexion, 3, 2026, 150.0).unwrap();
+        assert!(guardar_ingreso(&conexion, 4, 2026, -1.0).is_err());
+        assert!(guardar_ingreso(&conexion, 4, 2026, f64::NAN).is_err());
+
+        assert_eq!(obtener_ingresos(&conexion).unwrap(), vec![
+            IngresoMensual { mes: 12, anio: 2025, monto: 80.0 },
+            IngresoMensual { mes: 3, anio: 2026, monto: 150.0 },
+        ]);
+
+        eliminar_ingreso(&conexion, 3, 2026).unwrap();
+        assert_eq!(obtener_ingresos(&conexion).unwrap().len(), 1);
     }
 
     #[test]

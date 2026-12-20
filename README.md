@@ -8,6 +8,7 @@ Aplicación de escritorio para registrar y analizar gastos personales. Permite o
 - Registro de descripción, importe, fecha, categoría y persona.
 - Filtrado mensual y ordenamiento de la lista de gastos.
 - Panel de análisis con total mensual, comparación con el mes anterior, mayor gasto y gráficos de evolución, categorías y personas.
+- Ingreso mensual, comparado con los gastos en el análisis y en el gráfico anual.
 - Administración de categorías, personas y período predeterminado.
 - Persistencia local con SQLite; la aplicación crea la base de datos y sus valores iniciales automáticamente.
 - Búsqueda de actualizaciones publicadas en el repositorio de GitHub; en Windows permite descargar y ejecutar el instalador.

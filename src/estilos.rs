@@ -121,6 +121,9 @@ pub const ANALISIS_TEXTO_SECUNDARIO: Color = Color::from_rgb8(180, 190, 205);
 pub const ANALISIS_ACENTO: Color = Color::from_rgb8(136, 192, 208);
 pub const ANALISIS_ACENTO_SUAVE: Color = Color::from_rgb8(163, 190, 140);
 pub const ANALISIS_BARRA_FONDO: Color = Color::from_rgb8(76, 86, 106);
+pub const ANALISIS_INGRESO: Color = Color::from_rgb8(236, 239, 244);
+pub const ANALISIS_EXCEDENTE: Color = Color::from_rgb8(208, 92, 102);
+pub const ANALISIS_EXCEDENTE_SUAVE: Color = Color::from_rgb8(142, 82, 95);
 
 
 // ==================================================
