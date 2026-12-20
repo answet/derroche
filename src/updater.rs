@@ -253,8 +253,9 @@ pub async fn descargar_actualizacion(
 ) -> Result<std::path::PathBuf, String> {
     let resultado = std::thread::spawn(move || {
         let cliente = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(10))
+            // El instalador pesa ~10 MB: el límite contempla conexiones lentas.
+            .timeout(Duration::from_secs(600))
             .build()
             .map_err(|error| {
                 format!(

@@ -55,6 +55,7 @@ pub struct Estado {
     pub actualizacion_disponible: Option<(String, Option<String>)>,
     pub buscando_actualizacion: bool,
     pub busqueda_actualizacion_realizada: bool,
+    pub descargando_actualizacion: bool,
     pub error_actualizacion: Option<String>,
     pub eliminacion_pendiente: Option<EliminacionPendiente>,
     pub error: Option<String>,
@@ -97,6 +98,7 @@ impl Default for Estado {
             actualizacion_disponible: None,
             buscando_actualizacion: false,
             busqueda_actualizacion_realizada: false,
+            descargando_actualizacion: false,
             error_actualizacion: None,
             eliminacion_pendiente: None,
             error: None,
@@ -550,6 +552,10 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
 
         #[cfg(target_os = "windows")]
         Message::DescargarActualizacion => {
+            if estado.descargando_actualizacion {
+                return Task::none();
+            }
+
             estado.error_actualizacion = None;
 
             if let Some(url) = estado
@@ -557,6 +563,8 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
                 .as_ref()
                 .and_then(|(_, url)| url.as_ref())
             {
+                estado.descargando_actualizacion = true;
+
                 Task::perform(
                     crate::updater::descargar_actualizacion(url.clone()),
                     Message::ActualizacionDescargada,
@@ -568,6 +576,8 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
 
         #[cfg(target_os = "windows")]
         Message::ActualizacionDescargada(resultado) => {
+            estado.descargando_actualizacion = false;
+
             match resultado {
                 Ok(ruta) => {
                     if let Err(error) =
@@ -728,7 +738,8 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
             .color(estilos::TEXTO_SUAVE),
         boton_texto(
             if estado.buscando_actualizacion { "Buscando…" } else { "Buscar actualizaciones" },
-            (!estado.buscando_actualizacion).then_some(Message::BuscarActualizacion),
+            (!estado.buscando_actualizacion && !estado.descargando_actualizacion)
+                .then_some(Message::BuscarActualizacion),
         ),
     ]
     .spacing(10);
@@ -749,10 +760,13 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
     #[cfg(target_os = "windows")]
     if estado.actualizacion_disponible.is_some() {
         actualizacion = actualizacion.push(
-            button(text("Descargar e instalar").size(14))
-                .padding([8, 14])
-                .on_press(Message::DescargarActualizacion)
-                .style(estilos::estilo_boton_primario),
+            button(
+                text(if estado.descargando_actualizacion { "Descargando…" } else { "Descargar e instalar" })
+                    .size(14),
+            )
+            .padding([8, 14])
+            .on_press_maybe((!estado.descargando_actualizacion).then_some(Message::DescargarActualizacion))
+            .style(estilos::estilo_boton_primario),
         );
     }
 
