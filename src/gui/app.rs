@@ -26,6 +26,8 @@ pub fn run() -> iced::Result {
 
     iced::application(inicializar, update, view)
         .title("Derroche")
+        // La interfaz usa colores oscuros fijos: no seguir el tema del sistema.
+        .theme(iced::Theme::Dark)
         .window(iced::window::Settings {
             icon: Some(icono),
             decorations: true,
