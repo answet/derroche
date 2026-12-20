@@ -1167,6 +1167,7 @@ fn fila_prevista<'a>(estado: &'a Estado, recurrente: &'a Recurrente, compacta: b
             .spacing(12),
             row![
                 text(format!("{fecha} · {}", recurrente.persona)).size(12).color(estilos::TEXTO_TENUE),
+                etiqueta_categoria(estado, &recurrente.categoria, 12),
                 Space::new().width(Length::Fill),
                 acciones,
             ]

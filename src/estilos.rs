@@ -58,56 +58,6 @@ pub const FONDO_CONFIGURACION: Color =
     Color::from_rgb8(67, 76, 94);
 
 
-// --------------------------------------------------
-// Configuración - Botones
-// --------------------------------------------------
-
-pub const BOTONES_CONFIGURACION_AGREGAR: Color =
-    Color::from_rgb8(94, 129, 172);
-
-pub const TEXTO_CONFIGURACION_AGREGAR: Color =
-    Color::from_rgb8(229, 233, 240);
-
-pub const BOTONES_CONFIGURACION_ELIMINAR: Color =
-    Color::from_rgb8(191, 97, 106);
-
-pub const TEXTO_CONFIGURACION_ELIMINAR: Color =
-    Color::from_rgb8(229, 233, 240);
-
-pub fn estilo_boton_configuracion_agregar(
-    _theme: &Theme,
-    _status: button::Status,
-) -> button::Style {
-    button::Style {
-        background: Some(Background::Color(BOTONES_CONFIGURACION_AGREGAR)),
-        text_color: TEXTO_CONFIGURACION_AGREGAR,
-        ..Default::default()
-    }
-}
-
-pub fn estilo_boton_configuracion_eliminar(
-    _theme: &Theme,
-    _status: button::Status,
-) -> button::Style {
-    button::Style {
-        background: Some(Background::Color(BOTONES_CONFIGURACION_ELIMINAR)),
-        text_color: TEXTO_CONFIGURACION_ELIMINAR,
-        ..Default::default()
-    }
-}
-
-
-// --------------------------------------------------
-// Configuración - Listas
-// --------------------------------------------------
-
-pub const BOTON_CONFIGURACION_LISTA: Color =
-    Color::from_rgb8(59, 66, 82);
-
-pub const BOTON_CONFIGURACION_LISTA_TEXTO: Color =
-    Color::from_rgb8(229, 233, 240);
-
-
 // ==================================================
 // DISEÑO COMPARTIDO (Gastos y Análisis)
 // ==================================================
@@ -205,6 +155,8 @@ fn resaltado(color: Color, status: button::Status) -> Color {
     match status {
         button::Status::Hovered => Color { a: 0.85, ..color },
         button::Status::Pressed => Color { a: 0.7, ..color },
+        // Atenuado para que se note que no se puede usar.
+        button::Status::Disabled => Color { a: 0.35, ..color },
         _ => color,
     }
 }

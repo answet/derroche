@@ -9,6 +9,7 @@ use crate::formato::{anios_alrededor, nombre_mes, numero_mes, MESES};
 
 use std::path::{Path, PathBuf};
 
+use super::iconos;
 use crate::archivos;
 use crate::estilos;
 use crate::repository::{CATEGORIA_SIN_CATEGORIA_ID, PERSONA_GENERAL_ID};
@@ -594,209 +595,235 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
     }
 }
 
+// --------------------------------------------------
+// Piezas comunes de la pantalla
+// --------------------------------------------------
+
+/// Tarjeta con título, explicación breve y contenido.
+fn tarjeta<'a>(
+    titulo: &'static str,
+    descripcion: &'static str,
+    contenido: impl Into<Element<'a, Message>>,
+) -> container::Container<'a, Message> {
+    container(
+        column![
+            column![
+                text(titulo).size(18).font(estilos::negrita()).color(estilos::TEXTO),
+                text(descripcion).size(13).color(estilos::TEXTO_TENUE),
+            ]
+            .spacing(4),
+            contenido.into(),
+        ]
+        .spacing(16),
+    )
+    .padding(20)
+    .width(Length::Fill)
+    .style(estilos::estilo_tarjeta)
+}
+
+fn etiqueta(texto: &'static str) -> iced::widget::Text<'static> {
+    text(texto.to_uppercase()).size(11).font(estilos::negrita()).color(estilos::TEXTO_TENUE)
+}
+
+fn campo<'a>(marcador: &str, valor: &'a str, al_cambiar: fn(String) -> Message, al_enviar: Message) -> iced::widget::TextInput<'a, Message> {
+    text_input(marcador, valor)
+        .on_input(al_cambiar)
+        .on_submit(al_enviar)
+        .size(14)
+        .padding(9)
+        .style(estilos::estilo_campo)
+}
+
+fn boton_texto<'a>(etiqueta: impl text::IntoFragment<'a>, mensaje: Option<Message>) -> button::Button<'a, Message> {
+    button(text(etiqueta).size(14))
+        .padding([8, 14])
+        .on_press_maybe(mensaje)
+        .style(estilos::estilo_boton_azul)
+}
+
+fn boton_eliminar<'a>(mensaje: Message) -> Element<'a, Message> {
+    button(container(iconos::icono(iconos::ELIMINAR, 14.0, estilos::TEXTO)).center(Length::Fixed(28.0)))
+        .padding(0)
+        .on_press(mensaje)
+        .style(estilos::estilo_boton_peligro)
+        .into()
+}
+
+/// Fila de una lista con un fondo sutil, para separar los elementos.
+fn fila_lista<'a>(contenido: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(contenido)
+        .padding([6, 10])
+        .width(Length::Fill)
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(estilos::TARJETA_ALTERNA)),
+            border: Border { radius: 8.0.into(), ..Border::default() },
+            ..Default::default()
+        })
+        .into()
+}
+
+/// Alta y listado de categorías o personas; el registro predeterminado no se puede eliminar.
+#[allow(clippy::too_many_arguments)]
+fn lista_nombres<'a, T>(
+    elementos: &'a [T],
+    nombre: impl Fn(&'a T) -> &'a str,
+    id: impl Fn(&T) -> i32,
+    id_predeterminado: i32,
+    nuevo: &'a str,
+    marcador: &'static str,
+    al_cambiar: fn(String) -> Message,
+    al_agregar: Message,
+    al_eliminar: fn(i32) -> Message,
+) -> Element<'a, Message> {
+    let alta = row![
+        campo(marcador, nuevo, al_cambiar, al_agregar.clone()).width(Length::Fill),
+        boton_texto("Agregar", (!nuevo.trim().is_empty()).then_some(al_agregar)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let filas = column(elementos.iter().map(|elemento| {
+        let mut fila = row![text(nombre(elemento)).size(14).color(estilos::TEXTO).width(Length::Fill)]
+            .align_y(Alignment::Center)
+            .height(Length::Fixed(28.0));
+
+        // El registro predeterminado recibe los gastos reasignados.
+        if id(elemento) == id_predeterminado {
+            fila = fila.push(text("Predeterminada").size(12).color(estilos::TEXTO_TENUE));
+        } else {
+            fila = fila.push(boton_eliminar(al_eliminar(id(elemento))));
+        }
+
+        fila_lista(fila)
+    }))
+    .spacing(4);
+
+    column![alta, scrollable(filas).spacing(6).height(Length::Fixed(200.0))]
+        .spacing(12)
+        .into()
+}
+
 pub fn view(estado: &Estado) -> Element<'_, Message> {
     let anios = anios_alrededor(estado.anio_default);
 
     let selector_mes = pick_list(MESES, nombre_mes(estado.mes_default), |mes| {
         Message::MesDefaultSeleccionado(mes.to_string())
     })
-    .style(|_theme, _status| pick_list::Style {
-        background: Background::Color(estilos::BOTON_CONFIGURACION_LISTA),
-        text_color: estilos::BOTON_CONFIGURACION_LISTA_TEXTO,
-        border: Border::default(),
-        placeholder_color: estilos::BOTON_CONFIGURACION_LISTA,
-        handle_color: estilos::BOTON_CONFIGURACION_LISTA_TEXTO,
-    })
+    .text_size(14)
+    .padding(9)
+    .width(Length::Fill)
+    .style(estilos::estilo_selector)
     .menu_style(estilos::estilo_menu_selector);
 
-    let selector_anio = pick_list(
-        anios,
-        Some(estado.anio_default),
-        Message::AnioDefaultSeleccionado,
-    )
-    .style(|_theme, _status| pick_list::Style {
-        background: Background::Color(estilos::BOTON_CONFIGURACION_LISTA),
-        text_color: estilos::BOTON_CONFIGURACION_LISTA_TEXTO,
-        border: Border::default(),
-        placeholder_color: estilos::BOTON_CONFIGURACION_LISTA,
-        handle_color: estilos::BOTON_CONFIGURACION_LISTA_TEXTO,
-    })
-    .menu_style(estilos::estilo_menu_selector);
+    let selector_anio = pick_list(anios, Some(estado.anio_default), Message::AnioDefaultSeleccionado)
+        .text_size(14)
+        .padding(9)
+        .width(Length::Fixed(96.0))
+        .style(estilos::estilo_selector)
+        .menu_style(estilos::estilo_menu_selector);
 
-    let preferencias = container(
-        column![
-            text("Preferencias").size(24),
-            row![text("Mes por defecto"), selector_mes,]
-                .spacing(20)
-                .align_y(Alignment::Center),
-            row![text("Año por defecto"), selector_anio,]
-                .spacing(20)
-                .align_y(Alignment::Center),
-        ]
-        .spacing(15),
-    )
-    .width(Length::Fill);
-
-    let categorias = container(
-        column![
-            text("Categorías").size(24),
-            text_input("Nueva categoría", &estado.nueva_categoria,)
-                .on_input(Message::CategoriaNombreCambiado),
-            button("Agregar")
-                .on_press(Message::AgregarCategoria)
-                .style(estilos::estilo_boton_configuracion_agregar),
-            scrollable(
-                column(estado.categorias.iter().map(|categoria| {
-                    let mut fila = row![text(&categoria.nombre).width(Length::Fill)]
-                        .spacing(10);
-
-                    // El registro predeterminado recibe los gastos reasignados.
-                    if categoria.id != CATEGORIA_SIN_CATEGORIA_ID {
-                        fila = fila.push(
-                            button("Eliminar")
-                                .on_press(Message::SolicitarEliminarCategoria(categoria.id))
-                                .style(estilos::estilo_boton_configuracion_eliminar),
-                        );
-                    }
-
-                    fila.into()
-                }))
-                .spacing(8),
-            )
-            .spacing(8)
-            .height(Length::Fixed(220.0)),
-        ]
-        .spacing(15),
-    )
-    .width(Length::Fixed(250.0));
-
-    let personas = container(
-        column![
-            text("Personas").size(24),
-            text_input("Nueva persona", &estado.nueva_persona,)
-                .on_input(Message::PersonaNombreCambiado),
-            button("Agregar")
-                .on_press(Message::AgregarPersona)
-                .style(estilos::estilo_boton_configuracion_agregar),
-            scrollable(
-                column(estado.personas.iter().map(|persona| {
-                    let mut fila = row![text(&persona.nombre).width(Length::Fill)]
-                        .spacing(10);
-
-                    // El registro predeterminado recibe los gastos reasignados.
-                    if persona.id != PERSONA_GENERAL_ID {
-                        fila = fila.push(
-                            button("Eliminar")
-                                .on_press(Message::SolicitarEliminarPersona(persona.id))
-                                .style(estilos::estilo_boton_configuracion_eliminar),
-                        );
-                    }
-
-                    fila.into()
-                }))
-                .spacing(8),
-            )
-            .spacing(8)
-            .height(Length::Fixed(220.0)),
-        ]
-        .spacing(15),
-    )
-    .width(Length::Fixed(250.0));
-
-    let contenido_actualizaciones = column![
-        text("Actualizaciones").size(24),
-
-        text(format!(
-            "Versión actual: {}",
-            env!("CARGO_PKG_VERSION")
-        )),
-
-        button(if estado.buscando_actualizacion {
-            "Buscando..."
-        } else {
-            "Buscar actualizaciones"
-        })
-        .on_press_maybe(if estado.buscando_actualizacion {
-            None
-        } else {
-            Some(Message::BuscarActualizacion)
-        })
-        .style(estilos::estilo_boton_configuracion_agregar),
-
-        if let Some(error) = &estado.error_actualizacion {
-            text(error).color(estilos::TEXTO_ERROR)
-        } else if estado.busqueda_actualizacion_realizada {
-            match &estado.actualizacion_disponible {
-                Some((version, _)) => {
-                    text(format!(
-                        "Hay una nueva versión disponible: {}",
-                        version
-                    ))
-                }
-
-                None => {
-                    text("No hay actualizaciones disponibles.")
-                }
-            }
-        } else {
-            text("")
-        },
+    let mut actualizacion = column![
+        text(format!("Versión instalada: {}", env!("CARGO_PKG_VERSION")))
+            .size(14)
+            .color(estilos::TEXTO_SUAVE),
+        boton_texto(
+            if estado.buscando_actualizacion { "Buscando…" } else { "Buscar actualizaciones" },
+            (!estado.buscando_actualizacion).then_some(Message::BuscarActualizacion),
+        ),
     ]
-    .spacing(15);
+    .spacing(10);
+
+    if let Some(error) = &estado.error_actualizacion {
+        actualizacion = actualizacion.push(text(error).size(13).color(estilos::TEXTO_ERROR));
+    } else if estado.busqueda_actualizacion_realizada {
+        actualizacion = actualizacion.push(
+            text(match &estado.actualizacion_disponible {
+                Some((version, _)) => format!("Hay una nueva versión disponible: {version}"),
+                None => "Ya tenés la última versión.".to_string(),
+            })
+            .size(13)
+            .color(estilos::TEXTO_SUAVE),
+        );
+    }
 
     #[cfg(target_os = "windows")]
-    let boton_descargar = button("Descargar actualización")
-        .on_press(Message::DescargarActualizacion)
-        .style(estilos::estilo_boton_configuracion_agregar);
+    if estado.actualizacion_disponible.is_some() {
+        actualizacion = actualizacion.push(
+            button(text("Descargar e instalar").size(14))
+                .padding([8, 14])
+                .on_press(Message::DescargarActualizacion)
+                .style(estilos::estilo_boton_primario),
+        );
+    }
 
-    #[cfg(not(target_os = "windows"))]
-    let boton_descargar = text("");
+    let general = tarjeta(
+        "General",
+        "Período que se abre en Gastos y Análisis.",
+        column![
+            column![etiqueta("Período por defecto"), row![selector_mes, selector_anio].spacing(8)].spacing(6),
+            column![etiqueta("Actualizaciones"), actualizacion].spacing(6),
+        ]
+        .spacing(20),
+    );
 
-    let actualizaciones = if estado.actualizacion_disponible.is_some()
-    {
-        container(
-            column![
-                contenido_actualizaciones,
-                boton_descargar,
-            ]
-            .spacing(15),
-        )
-        .width(Length::Shrink)
-    } else {
-        container(contenido_actualizaciones)
-            .width(Length::Shrink)
-    };
+    let categorias = tarjeta(
+        "Categorías",
+        "Al eliminar una, sus gastos pasan a \"Sin Categoria\".",
+        lista_nombres(
+            &estado.categorias,
+            |categoria: &Categoria| categoria.nombre.as_str(),
+            |categoria| categoria.id,
+            CATEGORIA_SIN_CATEGORIA_ID,
+            &estado.nueva_categoria,
+            "Nueva categoría",
+            Message::CategoriaNombreCambiado,
+            Message::AgregarCategoria,
+            Message::SolicitarEliminarCategoria,
+        ),
+    );
 
-    let mut secciones = column![preferencias].spacing(30);
+    let personas = tarjeta(
+        "Personas",
+        "Al eliminar una, sus gastos pasan a \"General\".",
+        lista_nombres(
+            &estado.personas,
+            |persona: &Persona| persona.nombre.as_str(),
+            |persona| persona.id,
+            PERSONA_GENERAL_ID,
+            &estado.nueva_persona,
+            "Nueva persona",
+            Message::PersonaNombreCambiado,
+            Message::AgregarPersona,
+            Message::SolicitarEliminarPersona,
+        ),
+    );
+
+    let mut secciones = column![
+        column![
+            text("Configuración").size(24).font(estilos::negrita()).color(estilos::TEXTO),
+            text("Preferencias, listas y datos de la aplicación.").size(14).color(estilos::TEXTO_TENUE),
+        ]
+        .spacing(4),
+    ]
+    .spacing(20)
+    .max_width(1200);
 
     if let Some(error) = &estado.error {
-        secciones = secciones.push(text(error).color(estilos::TEXTO_ERROR));
+        secciones = secciones.push(text(error).size(14).color(estilos::TEXTO_ERROR));
     }
 
     secciones = secciones
-        .push(
-            container(
-                row![
-                    container(categorias),
-                    container(personas),
-                ]
-                .spacing(110)
-            )
-            .center_x(Length::Fill),
-        )
+        .push(row![general, categorias, personas].spacing(20))
         .push(seccion_recurrentes(estado))
-        .push(seccion_datos(estado))
-        .push(
-            container(actualizaciones)
-                .width(Length::Fill)
-                .align_x(Alignment::Start),
-        );
+        .push(seccion_datos(estado));
 
-    let contenido = container(scrollable(container(secciones).padding(40)).height(Length::Fill))
+    let contenido = container(
+        scrollable(container(secciones).padding(24).center_x(Length::Fill)).height(Length::Fill),
+    )
     .width(Length::Fill)
     .height(Length::Fill)
     .style(|_theme| container::Style {
-        background: Some(Background::Color(estilos::FONDO_CONFIGURACION)),
+        background: Some(Background::Color(estilos::FONDO)),
         ..Default::default()
     });
 
@@ -838,16 +865,18 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
         column![
             container(
                 column![
-                    text(titulo).size(26),
-                    text(nombre).size(20),
-                    text(detalle),
+                    text(titulo).size(20).font(estilos::negrita()).color(estilos::TEXTO),
+                    text(nombre).size(16).color(estilos::TEXTO),
+                    text(detalle).size(14).color(estilos::TEXTO_SUAVE),
                     row![
-                        button("Cancelar")
+                        button(text("Cancelar").size(14))
+                            .padding([8, 14])
                             .on_press(Message::CancelarEliminacion)
-                            .style(estilos::estilo_boton_configuracion_agregar),
-                        button(confirmar)
+                            .style(estilos::estilo_boton_secundario),
+                        button(text(confirmar).size(14))
+                            .padding([8, 14])
                             .on_press(Message::ConfirmarEliminacion)
-                            .style(estilos::estilo_boton_configuracion_eliminar),
+                            .style(estilos::estilo_boton_peligro),
                     ]
                     .spacing(12),
                 ]
@@ -855,15 +884,7 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
             )
             .padding(24)
             .width(Length::Fixed(460.0))
-            .style(|_theme| container::Style {
-                background: Some(Background::Color(estilos::FONDO_CONFIGURACION)),
-                border: Border {
-                    width: 1.0,
-                    radius: 12.0.into(),
-                    ..Border::default()
-                },
-                ..Default::default()
-            }),
+            .style(estilos::estilo_tarjeta),
         ]
         .width(Length::Fill)
         .height(Length::Fill)
@@ -888,14 +909,10 @@ fn selector_archivo<'a>(
 ) -> Element<'a, Message> {
     pick_list(opciones, elegido, al_elegir)
         .placeholder(vacio)
-        .width(Length::Fixed(320.0))
-        .style(|_theme, _status| pick_list::Style {
-            background: Background::Color(estilos::BOTON_CONFIGURACION_LISTA),
-            text_color: estilos::BOTON_CONFIGURACION_LISTA_TEXTO,
-            border: Border::default(),
-            placeholder_color: estilos::BOTON_CONFIGURACION_LISTA_TEXTO,
-            handle_color: estilos::BOTON_CONFIGURACION_LISTA_TEXTO,
-        })
+        .text_size(14)
+        .padding(9)
+        .width(Length::Fill)
+        .style(estilos::estilo_selector)
         .menu_style(estilos::estilo_menu_selector)
         .into()
 }
@@ -907,14 +924,40 @@ const DIAS: [u32; 31] = [
     31,
 ];
 
-fn estilo_lista(_theme: &iced::Theme, _status: pick_list::Status) -> pick_list::Style {
-    pick_list::Style {
-        background: Background::Color(estilos::BOTON_CONFIGURACION_LISTA),
-        text_color: estilos::BOTON_CONFIGURACION_LISTA_TEXTO,
-        border: Border::default(),
-        placeholder_color: estilos::BOTON_CONFIGURACION_LISTA_TEXTO,
-        handle_color: estilos::BOTON_CONFIGURACION_LISTA_TEXTO,
-    }
+
+/// Campo con su etiqueta encima.
+fn columna<'a>(nombre: &'static str, contenido: Element<'a, Message>, ancho: Length) -> Element<'a, Message> {
+    column![etiqueta(nombre), contenido].spacing(6).width(ancho).into()
+}
+
+/// Grupo de acciones de la tarjeta "Datos".
+fn bloque<'a>(titulo: &'static str, descripcion: &'static str, acciones: Element<'a, Message>) -> Element<'a, Message> {
+    column![
+        etiqueta(titulo),
+        text(descripcion).size(12).color(estilos::TEXTO_TENUE),
+        acciones,
+    ]
+    .spacing(8)
+    .width(Length::Fill)
+    .into()
+}
+
+fn selector_chico<'a, T, L, V>(
+    opciones: L,
+    seleccion: Option<V>,
+    al_elegir: impl Fn(T) -> Message + 'a,
+) -> pick_list::PickList<'a, T, L, V, Message>
+where
+    T: ToString + PartialEq + Clone + 'a,
+    L: std::borrow::Borrow<[T]> + 'a,
+    V: std::borrow::Borrow<T> + 'a,
+{
+    pick_list(opciones, seleccion, al_elegir)
+        .text_size(14)
+        .padding(9)
+        .width(Length::Fill)
+        .style(estilos::estilo_selector)
+        .menu_style(estilos::estilo_menu_selector)
 }
 
 fn seccion_recurrentes(estado: &Estado) -> Element<'_, Message> {
@@ -930,82 +973,90 @@ fn seccion_recurrentes(estado: &Estado) -> Element<'_, Message> {
         .or_else(|| estado.personas.iter().find(|persona| persona.id == PERSONA_GENERAL_ID));
 
     let alta = row![
-        text_input("Descripción (ej.: Alquiler)", &nuevo.descripcion)
-            .on_input(Message::RecurrenteDescripcionCambiada)
-            .on_submit(Message::AgregarRecurrente)
-            .width(Length::Fixed(220.0)),
-        text_input("Monto", &nuevo.monto)
-            .on_input(Message::RecurrenteMontoCambiado)
-            .on_submit(Message::AgregarRecurrente)
-            .width(Length::Fixed(110.0)),
-        text("Día"),
-        pick_list(DIAS, Some(nuevo.dia), Message::RecurrenteDiaSeleccionado)
-            .style(estilo_lista)
-            .menu_style(estilos::estilo_menu_selector),
-        pick_list(estado.categorias.as_slice(), categoria, Message::RecurrenteCategoriaSeleccionada)
-            .style(estilo_lista)
-            .menu_style(estilos::estilo_menu_selector),
-        pick_list(estado.personas.as_slice(), persona, Message::RecurrentePersonaSeleccionada)
-            .style(estilo_lista)
-            .menu_style(estilos::estilo_menu_selector),
-        button("Agregar")
-            .on_press(Message::AgregarRecurrente)
-            .style(estilos::estilo_boton_configuracion_agregar),
+        columna(
+            "Descripción",
+            campo("Ej.: Alquiler", &nuevo.descripcion, Message::RecurrenteDescripcionCambiada, Message::AgregarRecurrente).into(),
+            Length::FillPortion(3),
+        ),
+        columna(
+            "Monto",
+            campo("0", &nuevo.monto, Message::RecurrenteMontoCambiado, Message::AgregarRecurrente).into(),
+            Length::FillPortion(2),
+        ),
+        columna(
+            "Día",
+            selector_chico(DIAS, Some(nuevo.dia), Message::RecurrenteDiaSeleccionado).into(),
+            Length::Fixed(76.0),
+        ),
+        columna(
+            "Categoría",
+            selector_chico(estado.categorias.as_slice(), categoria, Message::RecurrenteCategoriaSeleccionada).into(),
+            Length::FillPortion(2),
+        ),
+        columna(
+            "Persona",
+            selector_chico(estado.personas.as_slice(), persona, Message::RecurrentePersonaSeleccionada).into(),
+            Length::FillPortion(2),
+        ),
+        boton_texto("Agregar", Some(Message::AgregarRecurrente)),
     ]
     .spacing(10)
-    .align_y(Alignment::Center);
+    .align_y(Alignment::End);
 
-    let mut contenido = column![
-        text("Gastos recurrentes").size(24),
-        text("Se proponen cada mes al abrir la aplicación; vos confirmás cuáles cargar.")
-            .color(estilos::TEXTO_TENUE),
-        alta,
-    ]
-    .spacing(15);
+    let mut contenido = column![alta].spacing(12);
 
     if let Some(error) = &estado.error_recurrentes {
-        contenido = contenido.push(text(error).color(estilos::TEXTO_ERROR));
+        contenido = contenido.push(text(error).size(13).color(estilos::TEXTO_ERROR));
+    }
+
+    if estado.recurrentes.is_empty() {
+        contenido = contenido.push(
+            text("Todavía no hay gastos recurrentes.").size(13).color(estilos::TEXTO_TENUE),
+        );
     }
 
     for recurrente in &estado.recurrentes {
+        let color = if recurrente.activo { estilos::TEXTO } else { estilos::TEXTO_TENUE };
         let detalle = format!(
-            "{} · día {} · {} · {}{}",
-            formatear_monto(recurrente.monto),
+            "día {} · {} · {}{}",
             recurrente.dia,
             recurrente.categoria,
             recurrente.persona,
             if recurrente.activo { "" } else { " · en pausa" },
         );
 
-        contenido = contenido.push(
+        contenido = contenido.push(fila_lista(
             row![
-                text(&recurrente.descripcion).width(Length::Fixed(220.0)),
-                text(detalle)
-                    .color(if recurrente.activo { estilos::TEXTO_SUAVE } else { estilos::TEXTO_TENUE })
-                    .width(Length::Fill),
-                button(if recurrente.activo { "Pausar" } else { "Reanudar" })
+                text(&recurrente.descripcion).size(14).font(estilos::negrita()).color(color).width(Length::FillPortion(3)),
+                text(formatear_monto(recurrente.monto)).size(14).color(color).width(Length::FillPortion(2)),
+                text(detalle).size(13).color(estilos::TEXTO_TENUE).width(Length::FillPortion(5)),
+                button(
+                    container(text(if recurrente.activo { "Pausar" } else { "Reanudar" }).size(13))
+                        .center_x(Length::Fill),
+                )
+                    .width(Length::Fixed(92.0))
+                    .padding([4, 12])
                     .on_press(Message::AlternarRecurrente(recurrente.id, !recurrente.activo))
-                    .style(estilos::estilo_boton_configuracion_agregar),
-                button("Eliminar")
-                    .on_press(Message::SolicitarEliminarRecurrente(recurrente.id))
-                    .style(estilos::estilo_boton_configuracion_eliminar),
+                    .style(estilos::estilo_boton_secundario),
+                boton_eliminar(Message::SolicitarEliminarRecurrente(recurrente.id)),
             ]
             .spacing(10)
+            .height(Length::Fixed(28.0))
             .align_y(Alignment::Center),
-        );
+        ));
     }
 
-    contenido.into()
+    tarjeta(
+        "Gastos recurrentes",
+        "Alquiler, servicios o suscripciones. Aparecen como opcionales en cada mes y al abrir la aplicación se confirman los pendientes.",
+        contenido,
+    )
+    .into()
 }
 
 fn seccion_datos(estado: &Estado) -> Element<'_, Message> {
     let datos = &estado.datos;
     let libre = |mensaje: Message| (!datos.trabajando).then_some(mensaje);
-    let boton = |etiqueta: String, mensaje: Option<Message>| {
-        button(text(etiqueta))
-            .on_press_maybe(mensaje)
-            .style(estilos::estilo_boton_configuracion_agregar)
-    };
 
     let periodo = format!(
         "Exportar {} {}",
@@ -1019,49 +1070,70 @@ fn seccion_datos(estado: &Estado) -> Element<'_, Message> {
         .map(|carpeta| carpeta.display().to_string())
         .unwrap_or_default();
 
-    let mut contenido = column![
-        text("Datos").size(24),
+    let exportar = bloque(
+        "Exportar CSV",
+        "Para abrir en Excel o en otra planilla.",
         row![
-            text(format!("Carpeta: {carpeta}")).color(estilos::TEXTO_TENUE),
-            boton("Abrir carpeta".to_string(), Some(Message::AbrirCarpeta)),
+            boton_texto(periodo, libre(Message::ExportarCsv(true))),
+            boton_texto("Todo", libre(Message::ExportarCsv(false))),
         ]
-        .spacing(12)
-        .align_y(Alignment::Center),
+        .spacing(8)
+        .into(),
+    );
+
+    let importar = bloque(
+        "Importar CSV",
+        "Los gastos repetidos no se duplican.",
         row![
-            text("Exportar CSV").width(Length::Fixed(150.0)),
-            boton(periodo, libre(Message::ExportarCsv(true))),
-            boton("Exportar todo".to_string(), libre(Message::ExportarCsv(false))),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-        row![
-            text("Importar CSV").width(Length::Fixed(150.0)),
             selector_archivo(&datos.archivos_csv, datos.csv_elegido.as_ref(), Message::CsvElegido, "No hay archivos .csv"),
-            boton(
-                "Importar".to_string(),
-                datos.csv_elegido.as_ref().and_then(|_| libre(Message::ImportarCsv)),
-            ),
+            boton_texto("Importar", datos.csv_elegido.as_ref().and_then(|_| libre(Message::ImportarCsv))),
         ]
-        .spacing(12)
-        .align_y(Alignment::Center),
+        .spacing(8)
+        .into(),
+    );
+
+    let copias = bloque(
+        "Copias de seguridad",
+        "Restaurar guarda antes una copia del estado actual.",
+        column![
+            boton_texto("Crear copia ahora", libre(Message::CrearBackup)),
+            row![
+                selector_archivo(&datos.backups, datos.backup_elegido.as_ref(), Message::BackupElegido, "No hay copias"),
+                button(text("Restaurar").size(14))
+                    .padding([8, 14])
+                    .on_press_maybe(datos.backup_elegido.as_ref().and_then(|_| libre(Message::SolicitarRestaurar)))
+                    .style(estilos::estilo_boton_peligro),
+            ]
+            .spacing(8),
+        ]
+        .spacing(8)
+        .into(),
+    );
+
+    let mut contenido = column![
+        row![exportar, importar, copias].spacing(24),
         row![
-            text("Copia de seguridad").width(Length::Fixed(150.0)),
-            boton("Crear copia".to_string(), libre(Message::CrearBackup)),
-            selector_archivo(&datos.backups, datos.backup_elegido.as_ref(), Message::BackupElegido, "No hay copias"),
-            button("Restaurar")
-                .on_press_maybe(datos.backup_elegido.as_ref().and_then(|_| libre(Message::SolicitarRestaurar)))
-                .style(estilos::estilo_boton_configuracion_eliminar),
+            text(format!("Carpeta: {carpeta}")).size(13).color(estilos::TEXTO_TENUE).width(Length::Fill),
+            button(text("Abrir carpeta").size(13))
+                .padding([6, 12])
+                .on_press(Message::AbrirCarpeta)
+                .style(estilos::estilo_boton_secundario),
         ]
         .spacing(12)
         .align_y(Alignment::Center),
     ]
-    .spacing(15);
+    .spacing(16);
 
     match &datos.resultado {
-        Some(Ok(mensaje)) => contenido = contenido.push(text(mensaje)),
-        Some(Err(error)) => contenido = contenido.push(text(error).color(estilos::TEXTO_ERROR)),
+        Some(Ok(mensaje)) => contenido = contenido.push(text(mensaje).size(13).color(estilos::VERDE)),
+        Some(Err(error)) => contenido = contenido.push(text(error).size(13).color(estilos::TEXTO_ERROR)),
         None => {}
     }
 
-    contenido.into()
+    tarjeta(
+        "Datos",
+        "Los archivos se guardan en una carpeta fija dentro de Documentos.",
+        contenido,
+    )
+    .into()
 }
