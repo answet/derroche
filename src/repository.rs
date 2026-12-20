@@ -2,8 +2,8 @@ use rusqlite::Connection;
 use chrono::NaiveDate;
 use crate::models::{Categoria, GastoDetalle, Persona, TotalMensual, GastoPorCategoria, GastoPorPersona, Configuracion};
 
-const CATEGORIA_SIN_CATEGORIA_ID: i32 = 1;
-const PERSONA_GENERAL_ID: i32 = 1;
+pub const CATEGORIA_SIN_CATEGORIA_ID: i32 = 1;
+pub const PERSONA_GENERAL_ID: i32 = 1;
 
 pub fn agregar_categoria(
     conn: &Connection,
@@ -443,7 +443,7 @@ pub fn actualizar_configuracion(
 
 #[cfg(test)]
 mod tests {
-    use super::agregar_gasto;
+    use super::{agregar_categoria, agregar_gasto, eliminar_categoria, obtener_categorias, obtener_gastos_detalle};
     use rusqlite::Connection;
 
     fn conexion() -> Connection {
@@ -459,5 +459,24 @@ mod tests {
         assert!(agregar_gasto(&conexion, "Prueba", f64::NAN, "01-01-2026", 1, 1).is_err());
         assert!(agregar_gasto(&conexion, "Prueba", 10.0, "31-02-2026", 1, 1).is_err());
         assert!(agregar_gasto(&conexion, "Prueba", 10.0, "29-02-2024", 1, 1).is_ok());
+    }
+
+    #[test]
+    fn eliminar_categoria_reasigna_sus_gastos() {
+        let conexion = conexion();
+        agregar_categoria(&conexion, "Comida").unwrap();
+        let id = obtener_categorias(&conexion)
+            .unwrap()
+            .into_iter()
+            .find(|categoria| categoria.nombre == "Comida")
+            .unwrap()
+            .id;
+        agregar_gasto(&conexion, "Pan", 10.0, "01-01-2026", id, 1).unwrap();
+
+        eliminar_categoria(&conexion, id).unwrap();
+
+        let gastos = obtener_gastos_detalle(&conexion).unwrap();
+        assert_eq!(gastos.len(), 1);
+        assert_eq!(gastos[0].categoria, "Sin Categoria");
     }
 }

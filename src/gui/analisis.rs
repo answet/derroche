@@ -1,6 +1,6 @@
 use iced::{
     Alignment, Background, Border, Color, Element, Length,
-    widget::{column, container, pick_list, row, text},
+    widget::{column, container, pick_list, row, scrollable, text, Space},
 };
 
 use crate::estilos;
@@ -12,18 +12,19 @@ pub enum Message { MesSeleccionado(String) }
 
 pub struct Estado {
     pub mes: u32, pub anio: i32,
-    pub total_mes: f64, pub total_mes_anterior: f64, pub diferencia_mes: f64,
+    pub total_mes: f64, pub total_mes_anterior: f64, pub diferencia_mes: Option<f64>,
     pub mayor_gasto: Option<GastoDetalle>,
     pub totales_mensuales: Vec<TotalMensual>,
     pub gastos_por_categoria: Vec<GastoPorCategoria>,
     pub gastos_por_persona: Vec<GastoPorPersona>,
+    pub error: Option<String>,
 }
 
 impl Default for Estado {
     fn default() -> Self {
         Self { mes: 8, anio: 2026, total_mes: 0.0, total_mes_anterior: 0.0,
-            diferencia_mes: 0.0, mayor_gasto: None, totales_mensuales: Vec::new(),
-            gastos_por_categoria: Vec::new(), gastos_por_persona: Vec::new() }
+            diferencia_mes: None, mayor_gasto: None, totales_mensuales: Vec::new(),
+            gastos_por_categoria: Vec::new(), gastos_por_persona: Vec::new(), error: None }
     }
 }
 
@@ -45,6 +46,22 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
         })
         .menu_style(estilos::estilo_menu_selector);
 
+    // Los datos en memoria pueden ser de otro mes, por lo que no se muestran junto al error.
+    if let Some(error) = &estado.error {
+        return container(column![
+            container(selector_mes).width(Length::Fill).center_x(Length::Fill),
+            text(format!("No se pudo cargar el análisis: {error}")).color(estilos::TEXTO_ERROR),
+        ].spacing(18))
+            .width(Length::Fill).height(Length::Fill).padding(32)
+            .style(|_theme| container::Style { background: Some(Background::Color(estilos::FONDO_ANALISIS)), ..Default::default() })
+            .into();
+    }
+
+    let cambio_mensual = match estado.diferencia_mes {
+        Some(diferencia) => format!("{diferencia:+.1}%"),
+        None => "Sin datos previos".to_string(),
+    };
+
     let mayor_gasto = match &estado.mayor_gasto {
         Some(gasto) => column![
             texto_principal(formatear_monto(gasto.monto), 25),
@@ -59,7 +76,7 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
     let resumen = row![
         tarjeta_resumen("TOTAL DEL MES", Some(formatear_monto(estado.total_mes)), None),
         tarjeta_resumen("MAYOR GASTO", None, Some(mayor_gasto.into())),
-        tarjeta_resumen("CAMBIO MENSUAL", Some(format!("{:+.1}%", estado.diferencia_mes)), None),
+        tarjeta_resumen("CAMBIO MENSUAL", Some(cambio_mensual), None),
     ].spacing(16).width(Length::Fill);
 
     let cabecera = column![
@@ -114,6 +131,11 @@ fn totales_del_anio(totales: &[TotalMensual], anio: i32) -> Vec<f64> {
         .map(|item| item.total).unwrap_or(0.0)).collect()
 }
 
+/// Los nombres completos no entran en el ancho de una barra.
+fn abreviatura_mes(mes: u32) -> String {
+    nombre_mes(mes).unwrap_or("").chars().take(3).collect()
+}
+
 fn grafico_evolucion(estado: &Estado) -> Element<'_, Message> {
     let valores = totales_del_anio(&estado.totales_mensuales, estado.anio);
     let maximo = valores.iter().copied().fold(0.0_f64, f64::max);
@@ -130,7 +152,7 @@ fn grafico_evolucion(estado: &Estado) -> Element<'_, Message> {
         barras = barras.push(column![
             texto_secundario(if *valor > 0.0 { formatear_monto(*valor) } else { String::new() }, 10),
             barra,
-            text(nombre_mes(mes).unwrap_or("")).size(11).color(if seleccionado { estilos::ANALISIS_ACENTO } else { estilos::ANALISIS_TEXTO_SECUNDARIO }),
+            text(abreviatura_mes(mes)).size(11).color(if seleccionado { estilos::ANALISIS_ACENTO } else { estilos::ANALISIS_TEXTO_SECUNDARIO }),
         ]
         .width(Length::FillPortion(1))
         .align_x(Alignment::Center)
@@ -150,6 +172,14 @@ fn grafico_personas(estado: &Estado) -> Element<'_, Message> {
         "Todavía no hay gastos en este período.", estilos::ANALISIS_ACENTO_SUAVE)
 }
 
+const PORCIONES_BARRA: u16 = 1000;
+
+/// Proporción del ancho disponible, para que las barras sean comparables con cualquier tamaño de ventana.
+fn porcion_barra(total: f64, maximo: f64) -> u16 {
+    if maximo <= 0.0 { return 1; }
+    ((total / maximo) * f64::from(PORCIONES_BARRA)).round().clamp(20.0, f64::from(PORCIONES_BARRA)) as u16
+}
+
 fn lista_distribucion<'a>(items: impl Iterator<Item = (&'a String, f64)>, vacio: &'a str, color: Color) -> Element<'a, Message> {
     let items: Vec<_> = items.collect();
     if items.is_empty() {
@@ -158,9 +188,13 @@ fn lista_distribucion<'a>(items: impl Iterator<Item = (&'a String, f64)>, vacio:
     let maximo = items.iter().map(|(_, total)| *total).fold(0.0_f64, f64::max);
     let mut filas = column![].spacing(12).padding([9, 0]);
     for (nombre, total) in items {
-        let ancho = if maximo > 0.0 { ((total / maximo) * 150.0).max(4.0) as f32 } else { 4.0 };
-        let progreso = container(container(text("")).width(Length::Fixed(ancho)).height(Length::Fixed(8.0))
-            .style(move |_theme| container::Style { background: Some(Background::Color(color)), border: Border { radius: 4.0.into(), ..Border::default() }, ..Default::default() }))
+        let lleno = porcion_barra(total, maximo);
+        let mut barra = row![container(text("")).width(Length::FillPortion(lleno)).height(Length::Fixed(8.0))
+            .style(move |_theme| container::Style { background: Some(Background::Color(color)), border: Border { radius: 4.0.into(), ..Border::default() }, ..Default::default() })];
+        if lleno < PORCIONES_BARRA {
+            barra = barra.push(Space::new().width(Length::FillPortion(PORCIONES_BARRA - lleno)));
+        }
+        let progreso = container(barra)
             .height(Length::Fixed(8.0)).width(Length::FillPortion(3))
             .style(|_theme| container::Style { background: Some(Background::Color(estilos::ANALISIS_BARRA_FONDO)), border: Border { radius: 4.0.into(), ..Border::default() }, ..Default::default() });
         filas = filas.push(row![
@@ -169,5 +203,23 @@ fn lista_distribucion<'a>(items: impl Iterator<Item = (&'a String, f64)>, vacio:
             texto_secundario(formatear_monto(total), 12).width(Length::FillPortion(2)),
         ].spacing(10).align_y(Alignment::Center));
     }
-    filas.into()
+    scrollable(filas).spacing(8).height(Length::Fill).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{abreviatura_mes, porcion_barra};
+
+    #[test]
+    fn las_barras_son_proporcionales_al_mayor_total() {
+        assert_eq!(porcion_barra(210.0, 210.0), 1000);
+        assert_eq!(porcion_barra(105.0, 210.0), 500);
+        assert_eq!(porcion_barra(0.01, 210.0), 20);
+    }
+
+    #[test]
+    fn abrevia_los_meses() {
+        assert_eq!(abreviatura_mes(9), "Sep");
+        assert_eq!(abreviatura_mes(0), "");
+    }
 }

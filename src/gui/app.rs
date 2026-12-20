@@ -115,6 +115,11 @@ pub enum Message {
     DatosAnalisisCargados(u32, i32, f64, f64, Option<GastoDetalle>, Vec<TotalMensual>, Vec<GastoPorCategoria>, Vec<GastoPorPersona>),
 
     ErrorCarga(String),
+    ErrorAnalisis(u32, i32, String),
+
+    CategoriaAgregada,
+    PersonaAgregada,
+    EliminacionRealizada,
 
     MostrarGastos,
     MostrarAnalisis,
@@ -237,6 +242,43 @@ fn cargar_datos_configuracion()
     ))
 }
 
+fn tarea_cargar_analisis(mes: u32, anio: i32) -> Task<Message> {
+    Task::perform(
+        async move { cargar_datos_analisis(mes, anio) },
+        move |resultado| match resultado {
+            Ok(datos) => Message::DatosAnalisisCargados(
+                mes,
+                anio,
+                datos.total_mes,
+                datos.total_mes_anterior,
+                datos.mayor_gasto,
+                datos.totales_mensuales,
+                datos.gastos_por_categoria,
+                datos.gastos_por_persona,
+            ),
+
+            Err(error) => Message::ErrorAnalisis(mes, anio, error),
+        },
+    )
+}
+
+/// Sin gastos en el mes anterior no existe un porcentaje de cambio.
+fn diferencia_porcentual(total: f64, total_anterior: f64) -> Option<f64> {
+    (total_anterior > 0.0).then(|| (total - total_anterior) / total_anterior * 100.0)
+}
+
+fn error_configuracion(error: String) -> Message {
+    Message::Configuracion(configuracion::Message::ErrorOperacion(error))
+}
+
+fn mensaje_error_alta(error: rusqlite::Error, tipo: &str) -> String {
+    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
+        format!("Ya existe una {tipo} con ese nombre")
+    } else {
+        error.to_string()
+    }
+}
+
 fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
     match mensaje {
         Message::MostrarGastos => {
@@ -245,6 +287,16 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
             estado.gastos.mes = estado.configuracion.mes_default;
 
             estado.gastos.anio = estado.configuracion.anio_default as u32;
+
+            // Al restablecer el período, la selección podría quedar fuera de la vista.
+            estado.gastos.gasto_seleccionado = None;
+
+            if matches!(
+                estado.gastos.modo_formulario,
+                gastos::ModoFormulario::ConfirmarEliminacion
+            ) {
+                estado.gastos.modo_formulario = gastos::ModoFormulario::Cerrado;
+            }
 
             Task::none()
         }
@@ -265,20 +317,7 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
                         )
                     }
 
-                    Err(error) => {
-                        println!("Error al cargar datos de configuracion: {error}");
-
-                        Message::Configuracion(
-                            configuracion::Message::DatosCargados(
-                                Configuracion {
-                                    mes_default: 8,
-                                    anio_default: 2026,
-                                },
-                                Vec::new(),
-                                Vec::new(),
-                            )
-                        )
-                    }
+                    Err(error) => error_configuracion(error),
                 },
             )
         }
@@ -296,7 +335,7 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
             },
             |resultado| match resultado {
                 Ok(categorias) => Message::CategoriasCargadas(categorias),
-                Err(error) => Message::ErrorCarga(error),
+                Err(error) => error_configuracion(error),
             },
         ),
 
@@ -308,17 +347,23 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
             },
             |resultado| match resultado {
                 Ok(personas) => Message::PersonasCargadas(personas),
-                Err(error) => Message::ErrorCarga(error),
+                Err(error) => error_configuracion(error),
             },
         ),
 
         Message::CategoriasCargadas(categorias) => {
+            estado.gastos.categoria = estado.gastos.categoria
+                .take()
+                .filter(|categoria| categorias.contains(categoria));
             estado.gastos.categorias = categorias.clone();
             estado.configuracion.categorias = categorias;
             Task::none()
         }
 
         Message::PersonasCargadas(personas) => {
+            estado.gastos.persona = estado.gastos.persona
+                .take()
+                .filter(|persona| personas.contains(persona));
             estado.gastos.personas = personas.clone();
             estado.configuracion.personas = personas;
             Task::none()
@@ -330,43 +375,7 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
             estado.analisis.mes = estado.configuracion.mes_default;
             estado.analisis.anio = estado.configuracion.anio_default;
 
-            let mes = estado.analisis.mes;
-            let anio = estado.analisis.anio;
-
-            Task::perform(
-                async move {
-                    cargar_datos_analisis(mes, anio)
-                },
-                move |resultado| match resultado {
-                    Ok(datos) => {
-                        Message::DatosAnalisisCargados(
-                            mes,
-                            anio,
-                            datos.total_mes,
-                            datos.total_mes_anterior,
-                            datos.mayor_gasto,
-                            datos.totales_mensuales,
-                            datos.gastos_por_categoria,
-                            datos.gastos_por_persona,
-                        )
-                    }
-
-                    Err(error) => {
-                        println!("Error al cargar datos de analisis: {error}");
-
-                        Message::DatosAnalisisCargados(
-                            mes,
-                            anio,
-                            0.0,
-                            0.0,
-                            None,
-                            Vec::new(),
-                            Vec::new(),
-                            Vec::new(),
-                        )
-                    }
-                },
-            )
+            tarea_cargar_analisis(estado.analisis.mes, estado.analisis.anio)
         }
 
         Message::Analisis(mensaje) => {
@@ -381,43 +390,7 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
             );
 
             if es_cambio_mes {
-                let mes = estado.analisis.mes;
-                let anio = estado.analisis.anio;
-
-                Task::perform(
-                    async move {
-                        cargar_datos_analisis(mes, anio)
-                    },
-                    move |resultado| match resultado {
-                        Ok(datos) => {
-                            Message::DatosAnalisisCargados(
-                                mes,
-                                anio,
-                                datos.total_mes,
-                                datos.total_mes_anterior,
-                                datos.mayor_gasto,
-                                datos.totales_mensuales,
-                                datos.gastos_por_categoria,
-                                datos.gastos_por_persona,
-                            )
-                        }
-
-                        Err(error) => {
-                            println!("Error al cargar datos de analisis: {error}");
-
-                            Message::DatosAnalisisCargados(
-                                mes,
-                                anio,
-                                0.0,
-                                0.0,
-                                None,
-                                Vec::new(),
-                                Vec::new(),
-                                Vec::new(),
-                            )
-                        }
-                    },
-                )
+                tarea_cargar_analisis(estado.analisis.mes, estado.analisis.anio)
             } else {
                 Task::none()
             }
@@ -444,20 +417,53 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
             estado.analisis.gastos_por_categoria = gastos_por_categoria;
             estado.analisis.gastos_por_persona = gastos_por_persona;
 
-            if total_anterior == 0.0 {
-                estado.analisis.diferencia_mes = 0.0;
-            } else {
-                estado.analisis.diferencia_mes =
-                    ((total - total_anterior) / total_anterior) * 100.0;
+            estado.analisis.diferencia_mes = diferencia_porcentual(total, total_anterior);
+            estado.analisis.error = None;
+
+            Task::none()
+        }
+
+        Message::ErrorAnalisis(mes, anio, error) => {
+            if estado.analisis.mes == mes && estado.analisis.anio == anio {
+                estado.analisis.error = Some(error);
             }
 
             Task::none()
         }
 
         Message::ErrorCarga(error) => {
-            estado.gastos.error = Some(error);
+            estado.gastos.error = Some(error.clone());
+            estado.configuracion.error = Some(error);
 
             Task::none()
+        }
+
+        Message::CategoriaAgregada => {
+            estado.configuracion.nueva_categoria.clear();
+            estado.configuracion.error = None;
+
+            Task::done(Message::CargarCategorias)
+        }
+
+        Message::PersonaAgregada => {
+            estado.configuracion.nueva_persona.clear();
+            estado.configuracion.error = None;
+
+            Task::done(Message::CargarPersonas)
+        }
+
+        // Los gastos se reasignan en la base, por lo que también hay que recargarlos.
+        Message::EliminacionRealizada => {
+            estado.configuracion.error = None;
+
+            Task::batch([
+                Task::done(Message::CargarCategorias),
+                Task::done(Message::CargarPersonas),
+                Task::perform(
+                    async { gastos::cargar_gastos() },
+                    |resultado| Message::Gastos(gastos::Message::GastosCargados(resultado)),
+                ),
+            ])
         }
 
         Message::Configuracion(mensaje) => {
@@ -479,16 +485,11 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
 
                             Ok::<(), String>(())
                         },
-                        |resultado| {
-                            if let Err(error) = resultado {
-                                println!(
-                                    "Error al guardar configuracion: {error}"
-                                );
-                            }
-
-                            Message::Configuracion(
-                                configuracion::Message::CargarDatos
-                            )
+                        |resultado| match resultado {
+                            Ok(()) => Message::Configuracion(
+                                configuracion::Message::ConfiguracionGuardada
+                            ),
+                            Err(error) => error_configuracion(error),
                         },
                     )
                 }
@@ -511,22 +512,13 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
                                 &conexion,
                                 &nombre,
                             )
-                            .map_err(|error| error.to_string())?;
+                            .map_err(|error| mensaje_error_alta(error, "categoría"))?;
 
                             Ok::<(), String>(())
                         },
-                        |resultado| {
-                            match resultado {
-                                Ok(()) => Message::CargarCategorias,
-
-                                Err(error) => {
-                                    println!(
-                                        "Error al agregar categoria: {error}"
-                                    );
-
-                                    Message::CargarCategorias
-                                }
-                            }
+                        |resultado| match resultado {
+                            Ok(()) => Message::CategoriaAgregada,
+                            Err(error) => error_configuracion(error),
                         },
                     )
                 }
@@ -549,22 +541,13 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
                                 &conexion,
                                 &nombre,
                             )
-                            .map_err(|error| error.to_string())?;
+                            .map_err(|error| mensaje_error_alta(error, "persona"))?;
 
                             Ok::<(), String>(())
                         },
-                        |resultado| {
-                            match resultado {
-                                Ok(()) => Message::CargarPersonas,
-
-                                Err(error) => {
-                                    println!(
-                                        "Error al agregar persona: {error}"
-                                    );
-
-                                    Message::CargarPersonas
-                                }
-                            }
+                        |resultado| match resultado {
+                            Ok(()) => Message::PersonaAgregada,
+                            Err(error) => error_configuracion(error),
                         },
                     )
                 }
@@ -582,18 +565,9 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
 
                             Ok::<(), String>(())
                         },
-                        |resultado| {
-                            match resultado {
-                                Ok(()) => Message::CargarCategorias,
-
-                                Err(error) => {
-                                    println!(
-                                        "Error al eliminar categoria: {error}"
-                                    );
-
-                                    Message::CargarCategorias
-                                }
-                            }
+                        |resultado| match resultado {
+                            Ok(()) => Message::EliminacionRealizada,
+                            Err(error) => error_configuracion(error),
                         },
                     )
                 }
@@ -611,18 +585,9 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
 
                             Ok::<(), String>(())
                         },
-                        |resultado| {
-                            match resultado {
-                                Ok(()) => Message::CargarPersonas,
-
-                                Err(error) => {
-                                    println!(
-                                        "Error al eliminar persona: {error}"
-                                    );
-
-                                    Message::CargarPersonas
-                                }
-                            }
+                        |resultado| match resultado {
+                            Ok(()) => Message::EliminacionRealizada,
+                            Err(error) => error_configuracion(error),
                         },
                     )
                 }
@@ -834,4 +799,56 @@ fn barra_navegacion(estado: &Estado) -> Element<'static, Message> {
         ..Default::default()
     })
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{configuracion, diferencia_porcentual, gastos, update, Estado, Message};
+    use crate::models::Categoria;
+
+    #[test]
+    fn no_hay_diferencia_sin_gastos_en_el_mes_anterior() {
+        assert_eq!(diferencia_porcentual(100.0, 0.0), None);
+        assert_eq!(diferencia_porcentual(150.0, 100.0), Some(50.0));
+    }
+
+    #[test]
+    fn el_campo_solo_se_vacia_si_el_alta_tuvo_exito() {
+        let mut estado = Estado::default();
+        estado.configuracion.nueva_categoria = "Comida".to_string();
+
+        let _ = update(&mut estado, Message::Configuracion(
+            configuracion::Message::ErrorOperacion("duplicada".to_string()),
+        ));
+        assert_eq!(estado.configuracion.nueva_categoria, "Comida");
+        assert_eq!(estado.configuracion.error.as_deref(), Some("duplicada"));
+
+        let _ = update(&mut estado, Message::CategoriaAgregada);
+        assert!(estado.configuracion.nueva_categoria.is_empty());
+        assert_eq!(estado.configuracion.error, None);
+    }
+
+    #[test]
+    fn descarta_del_formulario_una_categoria_eliminada() {
+        let mut estado = Estado::default();
+        estado.gastos.categoria = Some(Categoria { id: 2, nombre: "Comida".to_string() });
+
+        let _ = update(&mut estado, Message::CategoriasCargadas(vec![
+            Categoria { id: 1, nombre: "Sin Categoria".to_string() },
+        ]));
+
+        assert_eq!(estado.gastos.categoria, None);
+    }
+
+    #[test]
+    fn volver_a_gastos_descarta_la_seleccion() {
+        let mut estado = Estado::default();
+        estado.gastos.gasto_seleccionado = Some(1);
+        estado.gastos.modo_formulario = gastos::ModoFormulario::ConfirmarEliminacion;
+
+        let _ = update(&mut estado, Message::MostrarGastos);
+
+        assert_eq!(estado.gastos.gasto_seleccionado, None);
+        assert!(matches!(estado.gastos.modo_formulario, gastos::ModoFormulario::Cerrado));
+    }
 }

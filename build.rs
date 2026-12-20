@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 fn main() {
-    if cfg!(target_os = "windows") {
+    // `cfg!` describiría el equipo que compila, no el sistema de destino.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let manifest_dir = PathBuf::from(
             std::env::var("CARGO_MANIFEST_DIR").unwrap()
         );

@@ -253,11 +253,13 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
 
         Message::SolicitarEliminarGasto => {
             if estado.gasto_seleccionado.is_some() {
+                estado.error = None;
                 estado.modo_formulario = ModoFormulario::ConfirmarEliminacion;
             }
         }
 
         Message::CancelarEliminarGasto => {
+            estado.error = None;
             estado.modo_formulario = ModoFormulario::Cerrado;
         }
 
@@ -278,6 +280,10 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
                     estado.error = None;
                     estado.gasto_seleccionado = None;
 
+                    if matches!(estado.modo_formulario, ModoFormulario::ConfirmarEliminacion) {
+                        estado.modo_formulario = ModoFormulario::Cerrado;
+                    }
+
                     return Task::perform(
                         async {
                             cargar_gastos()
@@ -297,7 +303,7 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
                 && let Some(gasto) = estado.gastos.iter().find(|gasto| gasto.id == id).cloned()
             {
                     estado.descripcion = gasto.descripcion.clone();
-                    estado.monto = gasto.monto.to_string();
+                    estado.monto = monto_editable(gasto.monto);
                     estado.fecha = gasto.fecha.clone();
 
                     if let Err(error) = sincronizar_selectores_fecha(estado, &gasto.fecha) {
@@ -325,6 +331,7 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
         Message::GastosCargados(resultado) => {
             match resultado {
                 Ok(gastos) => {
+                    estado.error = None;
                     estado.gastos = gastos;
                 }
 
@@ -697,7 +704,7 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
                 ]
             };
 
-            let contenido = column![
+            let mut contenido = column![
                 selector_mes,
 
                 container(
@@ -743,6 +750,10 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::Center);
+
+            if let Some(error) = &estado.error {
+                contenido = contenido.push(text(error).color(estilos::TEXTO_ERROR));
+            }
 
             container(contenido)
                 .padding(30)
@@ -795,15 +806,50 @@ fn validar(estado: &Estado) -> Result<f64, String> {
 
 fn parsear_monto(entrada: &str) -> Result<f64, String> {
     let entrada = entrada.trim();
-    let normalizado = if entrada.contains(',') {
-        entrada.replace('.', "").replace(',', ".")
+
+    // Sin coma, "1.234" se lee como miles, igual que lo muestra `formatear_monto`.
+    let (entera, decimal) = if let Some(partes) = entrada.split_once(',') {
+        partes
+    } else if tiene_miles_validos(entrada) {
+        (entrada, "")
     } else {
-        entrada.to_string()
+        entrada.split_once('.').unwrap_or((entrada, ""))
     };
 
-    normalizado
+    let entera_valida = son_digitos(entera) || tiene_miles_validos(entera);
+
+    if !(entera_valida || entera.is_empty() && !decimal.is_empty())
+        || !son_digitos(decimal) && !decimal.is_empty()
+    {
+        return Err("El monto debe ser un numero valido".to_string());
+    }
+
+    let monto: f64 = format!("0{}.{}", entera.replace('.', ""), decimal)
         .parse()
-        .map_err(|_| "El monto debe ser un numero valido".to_string())
+        .map_err(|_| "El monto debe ser un numero valido".to_string())?;
+
+    Ok((monto * 100.0).round() / 100.0)
+}
+
+fn son_digitos(texto: &str) -> bool {
+    !texto.is_empty() && texto.chars().all(|caracter| caracter.is_ascii_digit())
+}
+
+fn tiene_miles_validos(texto: &str) -> bool {
+    let Some((primero, resto)) = texto.split_once('.') else {
+        return false;
+    };
+
+    son_digitos(primero)
+        && primero.len() <= 3
+        && !primero.starts_with('0')
+        && resto
+            .split('.')
+            .all(|grupo| grupo.len() == 3 && son_digitos(grupo))
+}
+
+fn monto_editable(monto: f64) -> String {
+    format!("{monto:.2}").replace('.', ",")
 }
 
 fn sincronizar_selectores_fecha(estado: &mut Estado, fecha: &str) -> Result<(), String> {
@@ -889,7 +935,7 @@ fn actualizar_gasto(
     .map_err(|error| error.to_string())
 }
 
-fn cargar_gastos() -> Result<Vec<GastoDetalle>, String> {
+pub fn cargar_gastos() -> Result<Vec<GastoDetalle>, String> {
     let conexion = crate::database::conectar_inicializada()?;
 
     crate::repository::obtener_gastos_detalle(&conexion)
@@ -913,11 +959,15 @@ fn confirmar_eliminacion(estado: &Estado) -> Element<'_, Message> {
         })
         .unwrap_or_else(|| "el gasto seleccionado".to_string());
 
+    let mensaje_error = text(estado.error.as_deref().unwrap_or_default())
+        .color(estilos::TEXTO_ERROR);
+
     container(
         column![
             text("¿Eliminar este gasto?").size(28),
             text(detalle).size(18),
             text("Esta acción no se puede deshacer."),
+            mensaje_error,
             row![
                 button("Cancelar")
                     .on_press(Message::CancelarEliminarGasto)
@@ -1233,12 +1283,66 @@ fn estilo_fila_gasto(seleccionado: bool) -> button::Style {
 
 #[cfg(test)]
 mod tests {
-    use super::{ultimo_dia_del_mes, parsear_monto};
+    use super::{
+        monto_editable, parsear_monto, reiniciar_formulario, ultimo_dia_del_mes, update, validar,
+        Estado, Message, ModoFormulario,
+    };
+    use crate::models::{Categoria, Persona};
 
     #[test]
     fn acepta_montos_en_formato_local() {
         assert_eq!(parsear_monto("1.234,50"), Ok(1234.5));
         assert_eq!(parsear_monto("1234.50"), Ok(1234.5));
+        assert_eq!(parsear_monto("1.234"), Ok(1234.0));
+        assert_eq!(parsear_monto("1.234.567"), Ok(1234567.0));
+        assert_eq!(parsear_monto("0.500"), Ok(0.5));
+        assert_eq!(parsear_monto(",50"), Ok(0.5));
+    }
+
+    #[test]
+    fn rechaza_montos_mal_formados() {
+        for entrada in ["", ",", ".", "1,234.50", "1.23,50", "1,2,3", "1.2.3", "abc", "-5", "inf"] {
+            assert!(parsear_monto(entrada).is_err(), "{entrada}");
+        }
+    }
+
+    #[test]
+    fn el_monto_precargado_al_editar_conserva_el_valor() {
+        for monto in [0.01, 1.23, 1234.0, 1234.5, 1234567.89] {
+            assert_eq!(parsear_monto(&monto_editable(monto)), Ok(monto));
+        }
+        assert_eq!(parsear_monto(&monto_editable(1.234)), Ok(1.23));
+    }
+
+    #[test]
+    fn rechaza_montos_menores_a_un_centavo() {
+        let mut estado = Estado {
+            categorias: vec![Categoria { id: 1, nombre: "Sin Categoria".to_string() }],
+            personas: vec![Persona { id: 1, nombre: "General".to_string() }],
+            ..Estado::default()
+        };
+        reiniciar_formulario(&mut estado);
+        estado.descripcion = "Prueba".to_string();
+
+        estado.monto = "0,001".to_string();
+        assert!(validar(&estado).is_err());
+
+        estado.monto = "0,01".to_string();
+        assert_eq!(validar(&estado), Ok(0.01));
+    }
+
+    #[test]
+    fn eliminar_un_gasto_cierra_la_confirmacion() {
+        let mut estado = Estado {
+            gasto_seleccionado: Some(1),
+            modo_formulario: ModoFormulario::ConfirmarEliminacion,
+            ..Estado::default()
+        };
+
+        let _ = update(&mut estado, Message::GastoEliminado(Ok(())));
+
+        assert!(matches!(estado.modo_formulario, ModoFormulario::Cerrado));
+        assert_eq!(estado.gasto_seleccionado, None);
     }
 
     #[test]

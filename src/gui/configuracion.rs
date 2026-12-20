@@ -1,4 +1,5 @@
-use iced::widget::{button, column, container, pick_list, row, text, text_input};
+use chrono::{Datelike, Local};
+use iced::widget::{button, column, container, pick_list, row, scrollable, text, text_input};
 
 use iced::{Alignment, Background, Border, Element, Length, Task};
 
@@ -6,6 +7,7 @@ use crate::models::{Categoria, Configuracion, Persona};
 use crate::formato::{anios_alrededor, nombre_mes, numero_mes, MESES};
 
 use crate::estilos;
+use crate::repository::{CATEGORIA_SIN_CATEGORIA_ID, PERSONA_GENERAL_ID};
 
 #[derive(Debug, Clone)]
 pub enum EliminacionPendiente {
@@ -28,13 +30,16 @@ pub struct Estado {
     pub busqueda_actualizacion_realizada: bool,
     pub error_actualizacion: Option<String>,
     pub eliminacion_pendiente: Option<EliminacionPendiente>,
+    pub error: Option<String>,
 }
 
 impl Default for Estado {
     fn default() -> Self {
+        let hoy = Local::now().date_naive();
+
         Self {
-            mes_default: 8,
-            anio_default: 2026,
+            mes_default: hoy.month(),
+            anio_default: hoy.year(),
 
             categorias: Vec::new(),
             personas: Vec::new(),
@@ -47,13 +52,15 @@ impl Default for Estado {
             busqueda_actualizacion_realizada: false,
             error_actualizacion: None,
             eliminacion_pendiente: None,
+            error: None,
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    CargarDatos,
+    ConfiguracionGuardada,
+    ErrorOperacion(String),
     DatosCargados(Configuracion, Vec<Categoria>, Vec<Persona>),
 
     MesDefaultSeleccionado(String),
@@ -87,13 +94,22 @@ pub enum Message {
 
 pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
     match mensaje {
-        Message::CargarDatos => Task::none(),
+        Message::ConfiguracionGuardada => {
+            estado.error = None;
+            Task::none()
+        }
+
+        Message::ErrorOperacion(error) => {
+            estado.error = Some(error);
+            Task::none()
+        }
 
         Message::DatosCargados(configuracion, categorias, personas) => {
             estado.mes_default = configuracion.mes_default;
             estado.anio_default = configuracion.anio_default;
             estado.categorias = categorias;
             estado.personas = personas;
+            estado.error = None;
 
             Task::none()
         }
@@ -112,12 +128,12 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
             Task::done(Message::GuardarConfiguracion)
         }
 
-        Message::GuardarConfiguracion => Task::none(),
-
-        Message::AgregarCategoria => {
-            estado.nueva_categoria.clear();
-            Task::none()
-        }
+        // `app::update` intercepta estas operaciones porque afectan a otras pantallas.
+        Message::GuardarConfiguracion
+        | Message::AgregarCategoria
+        | Message::AgregarPersona
+        | Message::EliminarCategoria(_)
+        | Message::EliminarPersona(_) => Task::none(),
 
         Message::SolicitarEliminarCategoria(id) => {
             estado.eliminacion_pendiente = estado
@@ -126,11 +142,6 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
                 .find(|categoria| categoria.id == id)
                 .cloned()
                 .map(EliminacionPendiente::Categoria);
-            Task::none()
-        }
-
-        Message::AgregarPersona => {
-            estado.nueva_persona.clear();
             Task::none()
         }
 
@@ -161,8 +172,6 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
             };
             Task::done(mensaje)
         }
-
-        Message::EliminarCategoria(_) | Message::EliminarPersona(_) => Task::none(),
 
         Message::CategoriaNombreCambiado(nombre) => {
             estado.nueva_categoria = nombre;
@@ -205,6 +214,8 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
 
         #[cfg(target_os = "windows")]
         Message::DescargarActualizacion => {
+            estado.error_actualizacion = None;
+
             if let Some(url) = estado
                 .actualizacion_disponible
                 .as_ref()
@@ -299,17 +310,26 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
             button("Agregar")
                 .on_press(Message::AgregarCategoria)
                 .style(estilos::estilo_boton_configuracion_agregar),
-            column(estado.categorias.iter().map(|categoria| {
-                row![
-                    text(&categoria.nombre).width(Length::Fill),
-                    button("Eliminar")
-                        .on_press(Message::SolicitarEliminarCategoria(categoria.id,),)
-                        .style(estilos::estilo_boton_configuracion_eliminar),
-                ]
-                .spacing(10)
-                .into()
-            }))
-            .spacing(8),
+            scrollable(
+                column(estado.categorias.iter().map(|categoria| {
+                    let mut fila = row![text(&categoria.nombre).width(Length::Fill)]
+                        .spacing(10);
+
+                    // El registro predeterminado recibe los gastos reasignados.
+                    if categoria.id != CATEGORIA_SIN_CATEGORIA_ID {
+                        fila = fila.push(
+                            button("Eliminar")
+                                .on_press(Message::SolicitarEliminarCategoria(categoria.id))
+                                .style(estilos::estilo_boton_configuracion_eliminar),
+                        );
+                    }
+
+                    fila.into()
+                }))
+                .spacing(8),
+            )
+            .spacing(8)
+            .height(Length::Fill),
         ]
         .spacing(15),
     )
@@ -323,17 +343,26 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
             button("Agregar")
                 .on_press(Message::AgregarPersona)
                 .style(estilos::estilo_boton_configuracion_agregar),
-            column(estado.personas.iter().map(|persona| {
-                row![
-                    text(&persona.nombre).width(Length::Fill),
-                    button("Eliminar")
-                        .on_press(Message::SolicitarEliminarPersona(persona.id,),)
-                        .style(estilos::estilo_boton_configuracion_eliminar),
-                ]
-                .spacing(10)
-                .into()
-            }))
-            .spacing(8),
+            scrollable(
+                column(estado.personas.iter().map(|persona| {
+                    let mut fila = row![text(&persona.nombre).width(Length::Fill)]
+                        .spacing(10);
+
+                    // El registro predeterminado recibe los gastos reasignados.
+                    if persona.id != PERSONA_GENERAL_ID {
+                        fila = fila.push(
+                            button("Eliminar")
+                                .on_press(Message::SolicitarEliminarPersona(persona.id))
+                                .style(estilos::estilo_boton_configuracion_eliminar),
+                        );
+                    }
+
+                    fila.into()
+                }))
+                .spacing(8),
+            )
+            .spacing(8)
+            .height(Length::Fill),
         ]
         .spacing(15),
     )
@@ -359,7 +388,9 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
         })
         .style(estilos::estilo_boton_configuracion_agregar),
 
-        if estado.busqueda_actualizacion_realizada {
+        if let Some(error) = &estado.error_actualizacion {
+            text(error).color(estilos::TEXTO_ERROR)
+        } else if estado.busqueda_actualizacion_realizada {
             match &estado.actualizacion_disponible {
                 Some((version, _)) => {
                     text(format!(
@@ -401,10 +432,14 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
             .width(Length::Shrink)
     };
 
-    let contenido = container(
-        column![
-            preferencias,
+    let mut secciones = column![preferencias].spacing(30);
 
+    if let Some(error) = &estado.error {
+        secciones = secciones.push(text(error).color(estilos::TEXTO_ERROR));
+    }
+
+    secciones = secciones
+        .push(
             container(
                 row![
                     container(categorias),
@@ -412,17 +447,16 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
                 ]
                 .spacing(110)
             )
-            .width(Length::Fill)
+            .height(Length::Fill)
             .center_x(Length::Fill),
-
+        )
+        .push(
             container(actualizaciones)
                 .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::Start)
-                .align_y(Alignment::End),
-        ]
-        .spacing(30),
-    )
+                .align_x(Alignment::Start),
+        );
+
+    let contenido = container(secciones)
     .padding(40)
     .width(Length::Fill)
     .height(Length::Fill)

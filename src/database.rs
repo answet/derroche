@@ -1,3 +1,4 @@
+use chrono::{Datelike, Local};
 use directories::ProjectDirs;
 use rusqlite::{Connection, Result};
 
@@ -88,10 +89,38 @@ pub fn inicializar_db(conexion: &Connection) -> rusqlite::Result<()> {
         [],
     )?;
 
+    let hoy = Local::now().date_naive();
+
     conexion.execute(
-        "INSERT OR IGNORE INTO configuracion (id, mes_default, anio_default) VALUES (1, 8, 2026)",
-        [],
+        "INSERT OR IGNORE INTO configuracion (id, mes_default, anio_default) VALUES (1, ?1, ?2)",
+        (hoy.month(), hoy.year()),
     )?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inicializar_db;
+    use crate::repository::{actualizar_configuracion, obtener_configuracion};
+    use chrono::{Datelike, Local};
+    use rusqlite::Connection;
+
+    #[test]
+    fn usa_el_periodo_actual_solo_en_bases_nuevas() {
+        let conexion = Connection::open_in_memory().unwrap();
+        inicializar_db(&conexion).unwrap();
+
+        let hoy = Local::now().date_naive();
+        let configuracion = obtener_configuracion(&conexion).unwrap();
+        assert_eq!(configuracion.mes_default, hoy.month());
+        assert_eq!(configuracion.anio_default, hoy.year());
+
+        actualizar_configuracion(&conexion, 3, 2020).unwrap();
+        inicializar_db(&conexion).unwrap();
+
+        let configuracion = obtener_configuracion(&conexion).unwrap();
+        assert_eq!(configuracion.mes_default, 3);
+        assert_eq!(configuracion.anio_default, 2020);
+    }
 }
