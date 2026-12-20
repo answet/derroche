@@ -720,8 +720,8 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
 
 fn tarea_cargar_pendientes() -> Task<Message> {
     Task::perform(
-        async { gastos::cargar_pendientes() },
-        |resultado| Message::Gastos(gastos::Message::PendientesCargados(resultado)),
+        async { gastos::cargar_recurrentes() },
+        |resultado| Message::Gastos(gastos::Message::RecurrentesCargados(resultado)),
     )
 }
 

@@ -98,9 +98,17 @@ pub fn inicializar_db(conexion: &Connection) -> rusqlite::Result<()> {
             categoria_id INTEGER NOT NULL REFERENCES categorias(id),
             persona_id INTEGER NOT NULL REFERENCES personas(id),
             activo INTEGER NOT NULL DEFAULT 1,
-            -- Último período ya cargado u omitido.
+            -- Los períodos hasta este inclusive no se proponen (alta o reanudación).
             ultimo_mes INTEGER NOT NULL CHECK(ultimo_mes BETWEEN 1 AND 12),
             ultimo_anio INTEGER NOT NULL
+        );
+
+        -- Períodos de cada recurrente ya cargados u omitidos.
+        CREATE TABLE IF NOT EXISTS recurrentes_resueltos (
+            recurrente_id INTEGER NOT NULL REFERENCES recurrentes(id) ON DELETE CASCADE,
+            mes INTEGER NOT NULL CHECK(mes BETWEEN 1 AND 12),
+            anio INTEGER NOT NULL,
+            PRIMARY KEY (recurrente_id, anio, mes)
         );
 
         CREATE INDEX IF NOT EXISTS idx_gastos_mes_anio

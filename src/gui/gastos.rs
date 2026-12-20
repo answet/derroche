@@ -12,13 +12,14 @@ use iced::widget::{
     responsive,
     scrollable,
     Space,
+    tooltip,
 };
 
 use chrono::{Datelike, NaiveDate, Local};
 use crate::formato::{
     anios_alrededor, formatear_monto, nombre_mes, numero_mes, periodo_anterior, periodo_siguiente, MESES,
 };
-use crate::models::{Categoria, Persona, GastoDetalle, RecurrentePendiente};
+use crate::models::{Categoria, Persona, GastoDetalle, Recurrente, RecurrentePendiente, DatosRecurrentes};
 use crate::estilos;
 use super::{componentes, iconos};
 
@@ -95,7 +96,11 @@ pub enum Message {
 
     OrdenarPor(ColumnaOrden),
 
-    PendientesCargados(Result<Vec<RecurrentePendiente>, String>),
+    RecurrentesCargados(Result<DatosRecurrentes, String>),
+    /// Carga el recurrente en el período que se está viendo.
+    CargarPrevisto(i32),
+    /// Omite el recurrente en el período que se está viendo.
+    OmitirPrevisto(i32),
     PendienteAlternado(usize, bool),
     PendienteMontoCambiado(usize, String),
     /// Carga los pendientes marcados y omite el resto.
@@ -151,6 +156,9 @@ pub struct Estado {
 
     pub pendientes: Vec<PendienteEditable>,
     pub error_pendientes: Option<String>,
+    /// Tras "Decidir más tarde", el aviso no se reabre hasta el próximo inicio.
+    pub pendientes_pospuestos: bool,
+    pub recurrentes: DatosRecurrentes,
 }
 
 impl Estado {
@@ -207,6 +215,8 @@ impl Default for Estado {
 
             pendientes: Vec::new(),
             error_pendientes: None,
+            pendientes_pospuestos: false,
+            recurrentes: DatosRecurrentes::default(),
         }
     }
 }
@@ -529,20 +539,55 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
             }
         }
 
-        Message::PendientesCargados(resultado) => match resultado {
-            Ok(pendientes) => {
-                estado.error_pendientes = None;
+        Message::RecurrentesCargados(resultado) => match resultado {
+            Ok(datos) => {
+                let anteriores = std::mem::take(&mut estado.pendientes);
+                let pendientes = if estado.pendientes_pospuestos {
+                    Vec::new()
+                } else {
+                    crate::repository::calcular_pendientes(&datos, Local::now().date_naive())
+                };
+
+                // Conserva lo que el usuario ya marcó o editó en el aviso.
                 estado.pendientes = pendientes
                     .into_iter()
-                    .map(|pendiente| PendienteEditable {
-                        monto: monto_editable(pendiente.recurrente.monto),
-                        pendiente,
-                        elegido: true,
+                    .map(|pendiente| {
+                        anteriores
+                            .iter()
+                            .find(|anterior| {
+                                anterior.pendiente.recurrente.id == pendiente.recurrente.id
+                                    && (anterior.pendiente.mes, anterior.pendiente.anio) == (pendiente.mes, pendiente.anio)
+                            })
+                            .cloned()
+                            .unwrap_or_else(|| PendienteEditable {
+                                monto: monto_editable(pendiente.recurrente.monto),
+                                pendiente,
+                                elegido: true,
+                            })
                     })
                     .collect();
+                estado.recurrentes = datos;
             }
             Err(error) => estado.error = Some(error),
         },
+
+        Message::CargarPrevisto(id) | Message::OmitirPrevisto(id) => {
+            let cargar = matches!(mensaje, Message::CargarPrevisto(_));
+
+            if let Some(recurrente) = estado.recurrentes.recurrentes.iter().find(|recurrente| recurrente.id == id) {
+                let pendiente = RecurrentePendiente {
+                    recurrente: recurrente.clone(),
+                    mes: estado.mes,
+                    anio: estado.anio as i32,
+                };
+                let monto = cargar.then_some(recurrente.monto);
+
+                return Task::perform(
+                    async move { resolver_pendientes(vec![(pendiente, monto)]) },
+                    Message::PendientesResueltos,
+                );
+            }
+        }
 
         Message::PendienteAlternado(indice, elegido) => {
             if let Some(pendiente) = estado.pendientes.get_mut(indice) {
@@ -589,15 +634,24 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
         Message::PosponerPendientes => {
             estado.pendientes.clear();
             estado.error_pendientes = None;
+            estado.pendientes_pospuestos = true;
         }
 
         Message::PendientesResueltos(resultado) => match resultado {
             Ok(()) => {
-                estado.pendientes.clear();
                 estado.error_pendientes = None;
-                return Task::perform(async { cargar_gastos() }, Message::GastosCargados);
+                return Task::batch([
+                    Task::perform(async { cargar_gastos() }, Message::GastosCargados),
+                    Task::perform(async { cargar_recurrentes() }, Message::RecurrentesCargados),
+                ]);
             }
-            Err(error) => estado.error_pendientes = Some(error),
+            Err(error) => {
+                if estado.pendientes.is_empty() {
+                    estado.error = Some(error);
+                } else {
+                    estado.error_pendientes = Some(error);
+                }
+            }
         },
 
         Message::DiaSeleccionado(dia) => {
@@ -746,6 +800,26 @@ fn gastos_visibles(estado: &Estado) -> (Vec<&GastoDetalle>, usize) {
     (del_periodo.into_iter().map(|(gasto, _)| gasto).collect(), cantidad_periodo)
 }
 
+/// Recurrentes que todavía pueden cargarse en el período, con la búsqueda y el filtro aplicados.
+fn previstos_visibles(estado: &Estado) -> Vec<&Recurrente> {
+    let busqueda = estado.busqueda.trim().to_lowercase();
+
+    let mut previstos: Vec<&Recurrente> = estado
+        .recurrentes
+        .previstos(estado.mes, estado.anio as i32)
+        .filter(|recurrente| {
+            estado.filtro_persona.as_ref().is_none_or(|persona| &recurrente.persona == persona)
+                && (busqueda.is_empty()
+                    || [&recurrente.descripcion, &recurrente.categoria, &recurrente.persona]
+                        .iter()
+                        .any(|campo| campo.to_lowercase().contains(&busqueda)))
+        })
+        .collect();
+
+    previstos.sort_by_key(|recurrente| recurrente.dia);
+    previstos
+}
+
 // Bajo este ancho, los metadatos pasan a una segunda línea para preservar legibilidad.
 const ANCHO_TABLA_COMPACTA: f32 = 560.0;
 
@@ -757,10 +831,12 @@ const ANCHO_ACCIONES: f32 = 64.0;
 
 fn tarjeta_tabla(estado: &Estado) -> Element<'_, Message> {
     let (visibles, cantidad_periodo) = gastos_visibles(estado);
+    let previstos = previstos_visibles(estado);
     let total: f64 = visibles.iter().map(|gasto| gasto.monto).sum();
+    let total_previsto: f64 = previstos.iter().map(|recurrente| recurrente.monto).sum();
     let cantidad = visibles.len();
 
-    let cuerpo: Element<'_, Message> = if visibles.is_empty() {
+    let cuerpo: Element<'_, Message> = if visibles.is_empty() && previstos.is_empty() {
         let mensaje = if cantidad_periodo == 0 {
             format!(
                 "No hay gastos en {} de {}.",
@@ -775,7 +851,7 @@ fn tarjeta_tabla(estado: &Estado) -> Element<'_, Message> {
             .center(Length::Fill)
             .into()
     } else {
-        responsive(move |tamano| tabla(estado, visibles.clone(), tamano.width)).into()
+        responsive(move |tamano| tabla(estado, visibles.clone(), previstos.clone(), tamano.width)).into()
     };
 
     let resumen = if cantidad == cantidad_periodo {
@@ -789,11 +865,19 @@ fn tarjeta_tabla(estado: &Estado) -> Element<'_, Message> {
             .size(12)
             .color(estilos::TEXTO_TENUE),
         Space::new().width(Length::Fill),
+        text(if total_previsto > 0.0 {
+            format!("+ {} recurrentes opcionales", formatear_monto(total_previsto))
+        } else {
+            String::new()
+        })
+        .size(12)
+        .color(estilos::TEXTO_TENUE),
         text(format!("Total {}", formatear_monto(total)))
             .size(13)
             .font(estilos::negrita())
             .color(estilos::TEXTO),
     ]
+    .spacing(12)
     .align_y(Alignment::Center)
     .padding([0, 16]);
 
@@ -816,7 +900,12 @@ fn separador<'a>() -> Element<'a, Message> {
         .into()
 }
 
-fn tabla<'a>(estado: &'a Estado, visibles: Vec<&'a GastoDetalle>, ancho_disponible: f32) -> Element<'a, Message> {
+fn tabla<'a>(
+    estado: &'a Estado,
+    visibles: Vec<&'a GastoDetalle>,
+    previstos: Vec<&'a Recurrente>,
+    ancho_disponible: f32,
+) -> Element<'a, Message> {
     let compacta = ancho_disponible < ANCHO_TABLA_COMPACTA;
 
     let encabezado: Element<'a, Message> = if compacta {
@@ -848,6 +937,22 @@ fn tabla<'a>(estado: &'a Estado, visibles: Vec<&'a GastoDetalle>, ancho_disponib
 
     for (indice, gasto) in visibles.into_iter().enumerate() {
         filas = filas.push(fila_gasto(estado, gasto, indice % 2 == 0, compacta));
+    }
+
+    if !previstos.is_empty() {
+        filas = filas.push(
+            container(
+                text("RECURRENTES PREVISTOS · OPCIONALES")
+                    .size(11)
+                    .font(estilos::negrita())
+                    .color(estilos::TEXTO_TENUE),
+            )
+            .padding(iced::Padding { top: 10.0, right: 16.0, bottom: 2.0, left: 16.0 }),
+        );
+
+        for recurrente in previstos {
+            filas = filas.push(fila_prevista(estado, recurrente, compacta));
+        }
     }
 
     column![
@@ -1015,6 +1120,89 @@ fn fila_gasto<'a>(estado: &'a Estado, gasto: &'a GastoDetalle, par: bool, compac
         .width(Length::Fill)
         .on_press(Message::GastoSeleccionado(gasto.id))
         .style(move |_theme, status| estilo_fila_gasto(seleccionado, par, status))
+        .into()
+}
+
+/// Un recurrente que todavía no se cargó en el período: se muestra atenuado,
+/// con botones para cargarlo u omitirlo.
+fn fila_prevista<'a>(estado: &'a Estado, recurrente: &'a Recurrente, compacta: bool) -> Element<'a, Message> {
+    let fecha = crate::repository::fecha_recurrente(recurrente.dia, estado.mes, estado.anio as i32)
+        .map(|fecha| fecha.format("%d/%m/%Y").to_string())
+        .unwrap_or_default();
+
+    let ayuda = |boton: Element<'a, Message>, texto: &'static str| -> Element<'a, Message> {
+        tooltip(
+            boton,
+            container(text(texto).size(12).color(estilos::TEXTO))
+                .padding([4, 8])
+                .style(estilos::estilo_caja_campo),
+            tooltip::Position::Top,
+        )
+        .into()
+    };
+
+    let omitir = button(container(text("×").size(16).color(estilos::TEXTO)).center(Length::Fixed(28.0)))
+        .padding(0)
+        .on_press(Message::OmitirPrevisto(recurrente.id))
+        .style(estilos::estilo_boton_secundario);
+
+    let acciones = row![
+        ayuda(
+            boton_icono(iconos::AGREGAR, Message::CargarPrevisto(recurrente.id), estilos::estilo_boton_azul),
+            "Cargar en este mes",
+        ),
+        ayuda(omitir.into(), "Omitir este mes"),
+    ]
+    .spacing(4);
+
+    let descripcion = texto_celda(&recurrente.descripcion, estilos::TEXTO_SUAVE);
+    let monto = texto_celda(formatear_monto(recurrente.monto), estilos::TEXTO_TENUE);
+
+    let contenido: Element<'a, Message> = if compacta {
+        column![
+            row![
+                celda(descripcion, 1),
+                container(monto).width(Length::Fixed(120.0)).align_right(Length::Fixed(120.0)),
+            ]
+            .spacing(12),
+            row![
+                text(format!("{fecha} · {}", recurrente.persona)).size(12).color(estilos::TEXTO_TENUE),
+                Space::new().width(Length::Fill),
+                acciones,
+            ]
+            .spacing(12)
+            .height(Length::Fixed(28.0))
+            .align_y(Alignment::Center),
+        ]
+        .spacing(2)
+        .into()
+    } else {
+        row![
+            celda(descripcion, COLUMNAS[0]),
+            container(monto).width(Length::FillPortion(COLUMNAS[1])).align_right(Length::FillPortion(COLUMNAS[1])),
+            celda(texto_celda(&recurrente.persona, estilos::TEXTO_TENUE), COLUMNAS[2]),
+            celda(etiqueta_categoria(estado, &recurrente.categoria, 14), COLUMNAS[3]),
+            celda(texto_celda(fecha, estilos::TEXTO_TENUE), COLUMNAS[4]),
+            container(acciones).width(Length::Fixed(ANCHO_ACCIONES)).align_right(Length::Fixed(ANCHO_ACCIONES)),
+        ]
+        .spacing(12)
+        .height(Length::Fixed(28.0))
+        .align_y(Alignment::Center)
+        .into()
+    };
+
+    container(contenido)
+        .padding([6, 16])
+        .width(Length::Fill)
+        .style(|_theme| container::Style {
+            background: None,
+            border: Border {
+                color: estilos::BORDE,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        })
         .into()
 }
 
@@ -1666,10 +1854,10 @@ fn actualizar_gasto(
     .map_err(|error| error.to_string())
 }
 
-pub fn cargar_pendientes() -> Result<Vec<RecurrentePendiente>, String> {
+pub fn cargar_recurrentes() -> Result<DatosRecurrentes, String> {
     let conexion = crate::database::conectar_inicializada()?;
 
-    crate::repository::obtener_recurrentes_pendientes(&conexion, Local::now().date_naive())
+    crate::repository::obtener_datos_recurrentes(&conexion)
         .map_err(|error| error.to_string())
 }
 
@@ -1854,7 +2042,7 @@ mod tests {
 
     #[test]
     fn los_pendientes_se_confirman_con_montos_validos() {
-        use crate::models::{Recurrente, RecurrentePendiente};
+        use crate::models::Recurrente;
 
         let recurrente = Recurrente {
             id: 1,
@@ -1871,9 +2059,10 @@ mod tests {
         };
         let mut estado = Estado::default();
 
-        let _ = update(&mut estado, Message::PendientesCargados(Ok(vec![
-            RecurrentePendiente { recurrente, mes: 12, anio: 2026 },
-        ])));
+        let _ = update(&mut estado, Message::RecurrentesCargados(Ok(crate::models::DatosRecurrentes {
+            recurrentes: vec![recurrente],
+            resueltos: Vec::new(),
+        })));
         assert_eq!(estado.pendientes[0].monto, "500,00");
         assert!(estado.pendientes[0].elegido);
 
@@ -1882,6 +2071,11 @@ mod tests {
         assert!(estado.error_pendientes.is_some());
 
         let _ = update(&mut estado, Message::PosponerPendientes);
+        assert!(estado.pendientes.is_empty());
+
+        // Al recargar los datos, el aviso pospuesto no vuelve a abrirse.
+        let datos = estado.recurrentes.clone();
+        let _ = update(&mut estado, Message::RecurrentesCargados(Ok(datos)));
         assert!(estado.pendientes.is_empty());
     }
 

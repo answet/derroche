@@ -81,7 +81,7 @@ pub struct Recurrente {
     pub persona_id: i32,
     pub persona: String,
     pub activo: bool,
-    /// Último período ya cargado u omitido.
+    /// Los períodos hasta este inclusive no se proponen.
     pub ultimo_mes: u32,
     pub ultimo_anio: i32,
 }
@@ -92,4 +92,28 @@ pub struct RecurrentePendiente {
     pub recurrente: Recurrente,
     pub mes: u32,
     pub anio: i32,
+}
+
+/// Recurrentes y los períodos ya resueltos, para calcular pendientes y previstos.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DatosRecurrentes {
+    pub recurrentes: Vec<Recurrente>,
+    /// `(recurrente_id, mes, anio)` ya cargados u omitidos.
+    pub resueltos: Vec<(i32, u32, i32)>,
+}
+
+impl DatosRecurrentes {
+    /// Si el recurrente todavía puede cargarse en ese período.
+    pub fn esta_previsto(&self, recurrente: &Recurrente, mes: u32, anio: i32) -> bool {
+        recurrente.activo
+            && (anio, mes) > (recurrente.ultimo_anio, recurrente.ultimo_mes)
+            && !self.resueltos.contains(&(recurrente.id, mes, anio))
+    }
+
+    /// Recurrentes que pueden cargarse en el período.
+    pub fn previstos(&self, mes: u32, anio: i32) -> impl Iterator<Item = &Recurrente> {
+        self.recurrentes
+            .iter()
+            .filter(move |recurrente| self.esta_previsto(recurrente, mes, anio))
+    }
 }
