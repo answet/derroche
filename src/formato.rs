@@ -62,9 +62,52 @@ pub fn formatear_monto(monto: f64) -> String {
     }
 }
 
+/// Para espacios angostos, donde el monto completo no entra.
+pub fn formatear_monto_corto(monto: f64) -> String {
+    let absoluto = monto.abs();
+
+    // Los límites contemplan el redondeo, para no mostrar "$1000k".
+    let (valor, sufijo) = if absoluto < 999.5 {
+        return formatear_monto(monto.round());
+    } else if absoluto < 999_950.0 {
+        (monto / 1_000.0, "k")
+    } else {
+        (monto / 1_000_000.0, "M")
+    };
+
+    // Un solo decimal, que `formatear_monto` completaría con un cero.
+    let numero = format!("{:.1}", valor.abs()).replace('.', ",");
+    let numero = numero.strip_suffix(",0").unwrap_or(&numero);
+    let signo = if monto < 0.0 { "-" } else { "" };
+
+    format!("{signo}${numero}{sufijo}")
+}
+
+/// Participación de `parte` en `total`, sin decimales.
+pub fn formatear_participacion(parte: f64, total: f64) -> String {
+    if total <= 0.0 {
+        return "0%".to_string();
+    }
+
+    let porcentaje = parte / total * 100.0;
+
+    if porcentaje > 0.0 && porcentaje < 1.0 {
+        "<1%".to_string()
+    } else {
+        format!("{porcentaje:.0}%")
+    }
+}
+
+pub fn formatear_variacion(porcentaje: f64) -> String {
+    format!("{porcentaje:+.1}%").replace('.', ",")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{anios_alrededor, formatear_monto, nombre_mes, numero_mes};
+    use super::{
+        anios_alrededor, formatear_monto, formatear_monto_corto, formatear_participacion,
+        formatear_variacion, nombre_mes, numero_mes,
+    };
 
     #[test]
     fn convierte_meses_validos_e_invalidos() {
@@ -80,6 +123,24 @@ mod tests {
         assert_eq!(formatear_monto(1234.5), "$1.234,50");
         assert_eq!(formatear_monto(-10.0), "-$10");
         assert_eq!(formatear_monto(999.999), "$1.000");
+    }
+
+    #[test]
+    fn abrevia_montos_grandes() {
+        assert_eq!(formatear_monto_corto(950.4), "$950");
+        assert_eq!(formatear_monto_corto(999.9), "$1k");
+        assert_eq!(formatear_monto_corto(45_300.0), "$45,3k");
+        assert_eq!(formatear_monto_corto(999_999.0), "$1M");
+        assert_eq!(formatear_monto_corto(1_234_567.0), "$1,2M");
+    }
+
+    #[test]
+    fn formatea_porcentajes() {
+        assert_eq!(formatear_participacion(32.0, 100.0), "32%");
+        assert_eq!(formatear_participacion(0.2, 100.0), "<1%");
+        assert_eq!(formatear_participacion(0.0, 0.0), "0%");
+        assert_eq!(formatear_variacion(12.5), "+12,5%");
+        assert_eq!(formatear_variacion(-3.0), "-3,0%");
     }
 
     #[test]

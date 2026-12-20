@@ -379,21 +379,13 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
         }
 
         Message::Analisis(mensaje) => {
-            let es_cambio_mes = matches!(
-                mensaje,
-                analisis::Message::MesSeleccionado(_)
-            );
-
+            // Todos los mensajes de esta pantalla cambian el período.
             analisis::update(
                 &mut estado.analisis,
                 mensaje,
             );
 
-            if es_cambio_mes {
-                tarea_cargar_analisis(estado.analisis.mes, estado.analisis.anio)
-            } else {
-                Task::none()
-            }
+            tarea_cargar_analisis(estado.analisis.mes, estado.analisis.anio)
         }
 
         Message::DatosAnalisisCargados(
