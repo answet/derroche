@@ -648,6 +648,27 @@ fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
                     )
                 }
 
+                // Importar o restaurar cambia gastos, categorías, personas y preferencias.
+                mensaje @ configuracion::Message::DatosReemplazados(_) => {
+                    let exito = matches!(&mensaje, configuracion::Message::DatosReemplazados(Ok(_)));
+                    let tarea = configuracion::update(&mut estado.configuracion, mensaje).map(Message::Configuracion);
+
+                    if !exito {
+                        return tarea;
+                    }
+
+                    Task::batch([
+                        tarea,
+                        Task::done(Message::MostrarConfiguracion),
+                        Task::done(Message::CargarCategorias),
+                        Task::done(Message::CargarPersonas),
+                        Task::perform(
+                            async { gastos::cargar_gastos() },
+                            |resultado| Message::Gastos(gastos::Message::GastosCargados(resultado)),
+                        ),
+                    ])
+                }
+
                 mensaje => {
                     configuracion::update(
                         &mut estado.configuracion,

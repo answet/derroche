@@ -1,8 +1,10 @@
 use chrono::{Datelike, Local};
 use directories::ProjectDirs;
 use rusqlite::{Connection, Result};
+use std::path::PathBuf;
 
-pub fn conectar() -> Result<Connection> {
+/// Ruta de `derroche.db` dentro del directorio de datos de la aplicación.
+pub fn ruta_db() -> Result<PathBuf> {
     let project_dirs = ProjectDirs::from("", "", "Derroche")
         .ok_or_else(|| {
             rusqlite::Error::InvalidPath(
@@ -19,9 +21,11 @@ pub fn conectar() -> Result<Connection> {
             )
         })?;
 
-    let ruta = directorio.join("derroche.db");
+    Ok(directorio.join("derroche.db"))
+}
 
-    let conexion = Connection::open(ruta)?;
+pub fn conectar() -> Result<Connection> {
+    let conexion = Connection::open(ruta_db()?)?;
 
     conexion.execute("PRAGMA foreign_keys = ON", [])?;
 

@@ -6,6 +6,9 @@ use iced::{Alignment, Background, Border, Element, Length, Task};
 use crate::models::{Categoria, Configuracion, Persona};
 use crate::formato::{anios_alrededor, nombre_mes, numero_mes, MESES};
 
+use std::path::{Path, PathBuf};
+
+use crate::archivos;
 use crate::estilos;
 use crate::repository::{CATEGORIA_SIN_CATEGORIA_ID, PERSONA_GENERAL_ID};
 
@@ -31,6 +34,22 @@ pub struct Estado {
     pub error_actualizacion: Option<String>,
     pub eliminacion_pendiente: Option<EliminacionPendiente>,
     pub error: Option<String>,
+
+    pub datos: Datos,
+}
+
+/// Exportación, importación y copias de seguridad.
+#[derive(Default)]
+pub struct Datos {
+    pub carpeta: Option<PathBuf>,
+    pub archivos_csv: Vec<String>,
+    pub csv_elegido: Option<String>,
+    pub backups: Vec<String>,
+    pub backup_elegido: Option<String>,
+    /// Copia que se va a restaurar, a la espera de confirmación.
+    pub restauracion_pendiente: Option<String>,
+    pub trabajando: bool,
+    pub resultado: Option<Result<String, String>>,
 }
 
 impl Default for Estado {
@@ -53,6 +72,8 @@ impl Default for Estado {
             error_actualizacion: None,
             eliminacion_pendiente: None,
             error: None,
+
+            datos: Datos::default(),
         }
     }
 }
@@ -90,6 +111,39 @@ pub enum Message {
     DescargarActualizacion,
     #[cfg(target_os = "windows")]
     ActualizacionDescargada(Result<std::path::PathBuf, String>),
+
+    ListarArchivos,
+    ArchivosListados(Result<(PathBuf, Vec<String>, Vec<String>), String>),
+    /// `true` exporta solo el período por defecto.
+    ExportarCsv(bool),
+    CsvElegido(String),
+    ImportarCsv,
+    BackupElegido(String),
+    CrearBackup,
+    SolicitarRestaurar,
+    RestaurarBackup(String),
+    AbrirCarpeta,
+    /// Resultado de exportar o crear una copia: no cambia los gastos.
+    OperacionDatos(Result<String, String>),
+    /// Resultado de importar o restaurar: `app::update` recarga el resto de las pantallas.
+    DatosReemplazados(Result<String, String>),
+}
+
+fn tarea_datos(
+    operacion: impl FnOnce(&Path) -> Result<String, String> + Send + 'static,
+    mensaje: fn(Result<String, String>) -> Message,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            let carpeta = archivos::carpeta()?;
+            operacion(&carpeta)
+        },
+        mensaje,
+    )
+}
+
+fn nombre_archivo(ruta: &Path) -> String {
+    ruta.file_name().map(|nombre| nombre.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
@@ -111,7 +165,119 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
             estado.personas = personas;
             estado.error = None;
 
+            Task::done(Message::ListarArchivos)
+        }
+
+        Message::ListarArchivos => Task::perform(
+            async {
+                let carpeta = archivos::carpeta()?;
+                let csv = archivos::listar(&carpeta, "csv");
+                let backups = archivos::listar(&carpeta, "db");
+                Ok((carpeta, csv, backups))
+            },
+            Message::ArchivosListados,
+        ),
+
+        Message::ArchivosListados(resultado) => {
+            match resultado {
+                Ok((carpeta, csv, backups)) => {
+                    let datos = &mut estado.datos;
+                    datos.carpeta = Some(carpeta);
+                    datos.csv_elegido = datos.csv_elegido.take().filter(|nombre| csv.contains(nombre)).or_else(|| csv.first().cloned());
+                    datos.backup_elegido = datos.backup_elegido.take().filter(|nombre| backups.contains(nombre)).or_else(|| backups.first().cloned());
+                    datos.archivos_csv = csv;
+                    datos.backups = backups;
+                }
+                Err(error) => estado.datos.resultado = Some(Err(error)),
+            }
             Task::none()
+        }
+
+        Message::ExportarCsv(solo_periodo) => {
+            let periodo = solo_periodo.then_some((estado.mes_default, estado.anio_default));
+            estado.datos.trabajando = true;
+
+            tarea_datos(
+                move |carpeta| {
+                    let conexion = crate::database::conectar_inicializada()?;
+                    let ruta = archivos::exportar_csv(&conexion, carpeta, periodo)?;
+                    Ok(format!("Gastos exportados en {}", nombre_archivo(&ruta)))
+                },
+                Message::OperacionDatos,
+            )
+        }
+
+        Message::CsvElegido(nombre) => {
+            estado.datos.csv_elegido = Some(nombre);
+            Task::none()
+        }
+
+        Message::ImportarCsv => {
+            let Some(nombre) = estado.datos.csv_elegido.clone() else {
+                return Task::none();
+            };
+            estado.datos.trabajando = true;
+
+            tarea_datos(
+                move |carpeta| {
+                    let conexion = crate::database::conectar_inicializada()?;
+                    let resumen = archivos::importar_csv(&conexion, &carpeta.join(&nombre))?;
+                    Ok(resumen.describir())
+                },
+                Message::DatosReemplazados,
+            )
+        }
+
+        Message::BackupElegido(nombre) => {
+            estado.datos.backup_elegido = Some(nombre);
+            Task::none()
+        }
+
+        Message::CrearBackup => {
+            estado.datos.trabajando = true;
+
+            tarea_datos(
+                |carpeta| {
+                    let conexion = crate::database::conectar_inicializada()?;
+                    let ruta = archivos::crear_backup(&conexion, carpeta)?;
+                    Ok(format!("Copia guardada en {}", nombre_archivo(&ruta)))
+                },
+                Message::OperacionDatos,
+            )
+        }
+
+        Message::SolicitarRestaurar => {
+            estado.datos.restauracion_pendiente = estado.datos.backup_elegido.clone();
+            Task::none()
+        }
+
+        Message::RestaurarBackup(nombre) => {
+            estado.datos.trabajando = true;
+
+            tarea_datos(
+                move |carpeta| {
+                    let respaldo = archivos::restaurar_backup(&carpeta.join(&nombre), carpeta)?;
+                    Ok(format!(
+                        "Copia {nombre} restaurada. Los datos anteriores quedaron en {}",
+                        nombre_archivo(&respaldo)
+                    ))
+                },
+                Message::DatosReemplazados,
+            )
+        }
+
+        Message::AbrirCarpeta => {
+            let resultado = archivos::carpeta().and_then(|carpeta| archivos::abrir_carpeta(&carpeta));
+            if let Err(error) = resultado {
+                estado.datos.resultado = Some(Err(error));
+            }
+            Task::none()
+        }
+
+        Message::OperacionDatos(resultado) | Message::DatosReemplazados(resultado) => {
+            estado.datos.trabajando = false;
+            estado.datos.resultado = Some(resultado);
+            Task::done(Message::ListarArchivos)
         }
 
         Message::MesDefaultSeleccionado(mes) => {
@@ -157,10 +323,15 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
 
         Message::CancelarEliminacion => {
             estado.eliminacion_pendiente = None;
+            estado.datos.restauracion_pendiente = None;
             Task::none()
         }
 
         Message::ConfirmarEliminacion => {
+            if let Some(nombre) = estado.datos.restauracion_pendiente.take() {
+                return Task::done(Message::RestaurarBackup(nombre));
+            }
+
             let mensaje = match estado.eliminacion_pendiente.take() {
                 Some(EliminacionPendiente::Categoria(categoria)) => {
                     Message::EliminarCategoria(categoria.id)
@@ -329,7 +500,7 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
                 .spacing(8),
             )
             .spacing(8)
-            .height(Length::Fill),
+            .height(Length::Fixed(220.0)),
         ]
         .spacing(15),
     )
@@ -362,7 +533,7 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
                 .spacing(8),
             )
             .spacing(8)
-            .height(Length::Fill),
+            .height(Length::Fixed(220.0)),
         ]
         .spacing(15),
     )
@@ -447,17 +618,16 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
                 ]
                 .spacing(110)
             )
-            .height(Length::Fill)
             .center_x(Length::Fill),
         )
+        .push(seccion_datos(estado))
         .push(
             container(actualizaciones)
                 .width(Length::Fill)
                 .align_x(Alignment::Start),
         );
 
-    let contenido = container(secciones)
-    .padding(40)
+    let contenido = container(scrollable(container(secciones).padding(40)).height(Length::Fill))
     .width(Length::Fill)
     .height(Length::Fill)
     .style(|_theme| container::Style {
@@ -465,29 +635,45 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
         ..Default::default()
     });
 
-    let Some(eliminacion) = &estado.eliminacion_pendiente else {
-        return contenido.into();
+    let confirmacion = if let Some(nombre) = &estado.datos.restauracion_pendiente {
+        Some((
+            "¿Restaurar esta copia?".to_string(),
+            nombre.clone(),
+            "Los datos actuales se reemplazarán por los de la copia. Antes se guardará una copia del estado actual en la misma carpeta.".to_string(),
+            "Sí, restaurar",
+        ))
+    } else {
+        estado.eliminacion_pendiente.as_ref().map(|eliminacion| {
+            let (tipo, nombre) = match eliminacion {
+                EliminacionPendiente::Categoria(categoria) => ("categoría", &categoria.nombre),
+                EliminacionPendiente::Persona(persona) => ("persona", &persona.nombre),
+            };
+
+            (
+                format!("¿Eliminar esta {tipo}?"),
+                nombre.clone(),
+                format!("Vas a eliminar la {tipo} \"{nombre}\". Esta acción no se puede deshacer."),
+                "Sí, eliminar",
+            )
+        })
     };
 
-    let (tipo, nombre) = match eliminacion {
-        EliminacionPendiente::Categoria(categoria) => ("categoría", &categoria.nombre),
-        EliminacionPendiente::Persona(persona) => ("persona", &persona.nombre),
+    let Some((titulo, nombre, detalle, confirmar)) = confirmacion else {
+        return contenido.into();
     };
 
     container(
         column![
             container(
                 column![
-                    text(format!("¿Eliminar esta {tipo}?" )).size(26),
+                    text(titulo).size(26),
                     text(nombre).size(20),
-                    text(format!(
-                        "Vas a eliminar la {tipo} \"{nombre}\". Esta acción no se puede deshacer."
-                    )),
+                    text(detalle),
                     row![
                         button("Cancelar")
                             .on_press(Message::CancelarEliminacion)
                             .style(estilos::estilo_boton_configuracion_agregar),
-                        button("Sí, eliminar")
+                        button(confirmar)
                             .on_press(Message::ConfirmarEliminacion)
                             .style(estilos::estilo_boton_configuracion_eliminar),
                     ]
@@ -520,4 +706,92 @@ pub fn view(estado: &Estado) -> Element<'_, Message> {
         ..Default::default()
     })
     .into()
+}
+
+fn selector_archivo<'a>(
+    opciones: &'a [String],
+    elegido: Option<&'a String>,
+    al_elegir: fn(String) -> Message,
+    vacio: &'static str,
+) -> Element<'a, Message> {
+    pick_list(opciones, elegido, al_elegir)
+        .placeholder(vacio)
+        .width(Length::Fixed(320.0))
+        .style(|_theme, _status| pick_list::Style {
+            background: Background::Color(estilos::BOTON_CONFIGURACION_LISTA),
+            text_color: estilos::BOTON_CONFIGURACION_LISTA_TEXTO,
+            border: Border::default(),
+            placeholder_color: estilos::BOTON_CONFIGURACION_LISTA_TEXTO,
+            handle_color: estilos::BOTON_CONFIGURACION_LISTA_TEXTO,
+        })
+        .menu_style(estilos::estilo_menu_selector)
+        .into()
+}
+
+fn seccion_datos(estado: &Estado) -> Element<'_, Message> {
+    let datos = &estado.datos;
+    let libre = |mensaje: Message| (!datos.trabajando).then_some(mensaje);
+    let boton = |etiqueta: String, mensaje: Option<Message>| {
+        button(text(etiqueta))
+            .on_press_maybe(mensaje)
+            .style(estilos::estilo_boton_configuracion_agregar)
+    };
+
+    let periodo = format!(
+        "Exportar {} {}",
+        nombre_mes(estado.mes_default).unwrap_or_default(),
+        estado.anio_default
+    );
+
+    let carpeta = datos
+        .carpeta
+        .as_ref()
+        .map(|carpeta| carpeta.display().to_string())
+        .unwrap_or_default();
+
+    let mut contenido = column![
+        text("Datos").size(24),
+        row![
+            text(format!("Carpeta: {carpeta}")).color(estilos::TEXTO_TENUE),
+            boton("Abrir carpeta".to_string(), Some(Message::AbrirCarpeta)),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+        row![
+            text("Exportar CSV").width(Length::Fixed(150.0)),
+            boton(periodo, libre(Message::ExportarCsv(true))),
+            boton("Exportar todo".to_string(), libre(Message::ExportarCsv(false))),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+        row![
+            text("Importar CSV").width(Length::Fixed(150.0)),
+            selector_archivo(&datos.archivos_csv, datos.csv_elegido.as_ref(), Message::CsvElegido, "No hay archivos .csv"),
+            boton(
+                "Importar".to_string(),
+                datos.csv_elegido.as_ref().and_then(|_| libre(Message::ImportarCsv)),
+            ),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+        row![
+            text("Copia de seguridad").width(Length::Fixed(150.0)),
+            boton("Crear copia".to_string(), libre(Message::CrearBackup)),
+            selector_archivo(&datos.backups, datos.backup_elegido.as_ref(), Message::BackupElegido, "No hay copias"),
+            button("Restaurar")
+                .on_press_maybe(datos.backup_elegido.as_ref().and_then(|_| libre(Message::SolicitarRestaurar)))
+                .style(estilos::estilo_boton_configuracion_eliminar),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(15);
+
+    match &datos.resultado {
+        Some(Ok(mensaje)) => contenido = contenido.push(text(mensaje)),
+        Some(Err(error)) => contenido = contenido.push(text(error).color(estilos::TEXTO_ERROR)),
+        None => {}
+    }
+
+    contenido.into()
 }
