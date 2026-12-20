@@ -1,0 +1,65 @@
+name: Release
+
+# Al pushear un tag vX.Y.Z compila y publica la release.
+# Ejecutado a mano solo compila y deja el instalador como artefacto.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Actualizar Rust
+        run: rustup update stable --no-self-update
+
+      - name: Leer y comprobar la versión
+        id: version
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::El tag $GITHUB_REF_NAME no coincide con la versión $version de Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Compilar
+        run: cargo build --release --locked
+
+      - name: Crear el instalador
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $rutas = "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe", "$env:ProgramFiles\Inno Setup *\ISCC.exe"
+          $iscc = Get-Item $rutas -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = Get-Item $rutas -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "No se encontró Inno Setup" }
+          & $iscc.FullName "/DMyAppVersion=$env:VERSION" installer\derroche.iss
+          exit $LASTEXITCODE
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Derroche-Setup
+          path: target/installer/Derroche-Setup.exe
+          if-no-files-found: error
+
+      - name: Publicar la release
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" target/installer/Derroche-Setup.exe
+          --verify-tag --title "Derroche $VERSION" --generate-notes

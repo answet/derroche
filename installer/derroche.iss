@@ -1,5 +1,8 @@
 #define MyAppName "Derroche"
-#define MyAppVersion "1.0.1"
+; El workflow de release pasa la versión de Cargo.toml con /DMyAppVersion.
+#ifndef MyAppVersion
+  #define MyAppVersion "1.1.0"
+#endif
 #define MyAppPublisher "Answet"
 #define MyAppURL "https://github.com/answet/derroche"
 #define MyAppExeName "derroche.exe"

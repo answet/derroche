@@ -59,6 +59,18 @@ cargo build --release
 
 El ejecutable se genera en `target/release/`. Para Windows, el proyecto incluye `installer/derroche.iss`, un script de Inno Setup para crear el instalador `Derroche-Setup.exe`.
 
+### Publicar una versión
+
+1. Actualizar `version` en `Cargo.toml`, ejecutar `cargo check` para actualizar `Cargo.lock`, y commitear y pushear ambos.
+2. Crear y pushear el tag con la misma versión:
+
+```bash
+git tag v1.1.0
+git push origin v1.1.0
+```
+
+GitHub Actions compila en Windows, crea el instalador y publica la release. También se puede ejecutar a mano desde la pestaña Actions para obtener el instalador sin publicar nada.
+
 ## Estructura del proyecto
 
 ```text
