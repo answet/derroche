@@ -154,6 +154,101 @@ pub fn agregar_gasto(
     Ok(())
 }
 
+/// Reparte el total en `cuotas` montos redondeados al centavo; la última absorbe la diferencia.
+pub fn repartir_cuotas(total: f64, cuotas: u32) -> Vec<f64> {
+    let cuotas = cuotas.max(1);
+    let total_centavos = (total * 100.0).round() as i64;
+    let cuota = (total_centavos as f64 / cuotas as f64).round() as i64;
+    let ultima = total_centavos - cuota * (cuotas as i64 - 1);
+
+    (0..cuotas)
+        .map(|numero| if numero + 1 == cuotas { ultima } else { cuota })
+        .map(|centavos| centavos as f64 / 100.0)
+        .collect()
+}
+
+/// Total a pagar con un recargo porcentual sobre el precio.
+pub fn total_con_interes(total: f64, interes: f64) -> f64 {
+    ((total * (1.0 + interes / 100.0)) * 100.0).round() / 100.0
+}
+
+/// Registra una compra en cuotas: un gasto por mes desde `fecha`, con el mismo día
+/// (o el último del mes si no existe).
+#[allow(clippy::too_many_arguments)]
+pub fn agregar_gasto_en_cuotas(
+    conn: &Connection,
+    descripcion: &str,
+    total: f64,
+    interes: f64,
+    cuotas: u32,
+    fecha: &str,
+    categoria_id: i32,
+    persona_id: i32,
+) -> rusqlite::Result<()> {
+    validar_datos_gasto(total, fecha)?;
+
+    if cuotas < 2 {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "Una compra en cuotas necesita al menos 2 cuotas".to_string(),
+        ));
+    }
+
+    if !interes.is_finite() || interes < 0.0 {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "El interés no puede ser negativo".to_string(),
+        ));
+    }
+
+    let inicio = NaiveDate::parse_from_str(fecha, "%d-%m-%Y").expect("fecha validada");
+    let montos = repartir_cuotas(total_con_interes(total, interes), cuotas);
+
+    if montos.iter().any(|monto| *monto <= 0.0) {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "El total es demasiado chico para esa cantidad de cuotas".to_string(),
+        ));
+    }
+
+    let tx = conn.unchecked_transaction()?;
+
+    tx.execute(
+        "INSERT INTO compras_cuotas (descripcion, total, interes, cuotas) VALUES (?1, ?2, ?3, ?4)",
+        (descripcion, total, interes, cuotas),
+    )?;
+    let compra_id = tx.last_insert_rowid();
+
+    for (indice, monto) in montos.into_iter().enumerate() {
+        let fecha_cuota = inicio
+            .checked_add_months(chrono::Months::new(indice as u32))
+            .ok_or_else(|| rusqlite::Error::InvalidParameterName("Fecha fuera de rango".to_string()))?;
+
+        tx.execute(
+            "
+            INSERT INTO gastos
+            (descripcion, monto, fecha, categoria_id, persona_id, compra_id, numero_cuota)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ",
+            (
+                format!("{descripcion} ({}/{cuotas})", indice + 1),
+                monto,
+                fecha_cuota.format("%d-%m-%Y").to_string(),
+                categoria_id,
+                persona_id,
+                compra_id,
+                indice as u32 + 1,
+            ),
+        )?;
+    }
+
+    tx.commit()
+}
+
+/// Elimina la compra y, en cascada, todas sus cuotas.
+pub fn eliminar_compra(conn: &Connection, compra_id: i32) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM compras_cuotas WHERE id = ?1", [compra_id])?;
+
+    Ok(())
+}
+
 pub fn eliminar_gasto(conn: &Connection, id: i32) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM gastos WHERE id = ?1",
@@ -498,6 +593,7 @@ pub fn actualizar_configuracion(
 #[cfg(test)]
 mod tests {
     use super::{
+        agregar_gasto_en_cuotas, eliminar_compra, repartir_cuotas, total_con_interes,
         agregar_categoria, agregar_gasto, eliminar_categoria, eliminar_ingreso, guardar_ingreso,
         obtener_categorias, obtener_gastos_detalle, obtener_ingresos,
     };
@@ -517,6 +613,47 @@ mod tests {
         assert!(agregar_gasto(&conexion, "Prueba", f64::NAN, "01-01-2026", 1, 1).is_err());
         assert!(agregar_gasto(&conexion, "Prueba", 10.0, "31-02-2026", 1, 1).is_err());
         assert!(agregar_gasto(&conexion, "Prueba", 10.0, "29-02-2024", 1, 1).is_ok());
+    }
+
+    #[test]
+    fn reparte_las_cuotas_sin_perder_centavos() {
+        assert_eq!(repartir_cuotas(100.0, 3), vec![33.33, 33.33, 33.34]);
+        assert_eq!(repartir_cuotas(200.0, 3), vec![66.67, 66.67, 66.66]);
+        assert_eq!(total_con_interes(100.0, 10.0), 110.0);
+    }
+
+    #[test]
+    fn una_compra_en_cuotas_genera_un_gasto_por_mes() {
+        let conexion = conexion();
+        agregar_gasto_en_cuotas(&conexion, "Heladera", 100.0, 10.0, 3, "31-01-2026", 1, 1).unwrap();
+
+        let mut gastos = obtener_gastos_detalle(&conexion).unwrap();
+        gastos.sort_by_key(|gasto| gasto.id);
+
+        let resumen: Vec<_> = gastos
+            .iter()
+            .map(|gasto| (gasto.descripcion.as_str(), gasto.fecha.as_str(), gasto.monto))
+            .collect();
+        assert_eq!(resumen, vec![
+            ("Heladera (1/3)", "31-01-2026", 36.67),
+            ("Heladera (2/3)", "28-02-2026", 36.67),
+            ("Heladera (3/3)", "31-03-2026", 36.66),
+        ]);
+
+        let compra = gastos[0].compra_id.unwrap();
+        assert!(gastos.iter().all(|gasto| gasto.compra_id == Some(compra)));
+
+        eliminar_compra(&conexion, compra).unwrap();
+        assert!(obtener_gastos_detalle(&conexion).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rechaza_compras_en_cuotas_invalidas() {
+        let conexion = conexion();
+        assert!(agregar_gasto_en_cuotas(&conexion, "X", 100.0, 0.0, 1, "01-01-2026", 1, 1).is_err());
+        assert!(agregar_gasto_en_cuotas(&conexion, "X", 100.0, -5.0, 3, "01-01-2026", 1, 1).is_err());
+        assert!(agregar_gasto_en_cuotas(&conexion, "X", 0.01, 0.0, 3, "01-01-2026", 1, 1).is_err());
+        assert!(obtener_gastos_detalle(&conexion).unwrap().is_empty());
     }
 
     #[test]

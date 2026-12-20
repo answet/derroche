@@ -28,6 +28,9 @@ const DIAS: [u32; 31] = [
     31,
 ];
 
+/// Opciones del selector de cuotas; 1 es un gasto normal.
+const CUOTAS: [u32; 8] = [1, 2, 3, 6, 9, 12, 18, 24];
+
 #[derive(Debug, Clone, Copy, Default)]
 pub enum ModoFormulario {
     #[default]
@@ -61,12 +64,16 @@ pub enum Message {
     DescripcionCambiada(String),
     CategoriaSeleccionada(Categoria),
     PersonaSeleccionada(Persona),
+    CuotasSeleccionadas(u32),
+    InteresCambiado(String),
 
     Agregar,
     Limpiar,
     EditarGasto,
     SolicitarEliminarGasto,
     ConfirmarEliminarGasto,
+    /// Elimina todas las cuotas de la compra del gasto seleccionado.
+    ConfirmarEliminarCompra,
     CancelarEliminarGasto,
 
     GastoAgregado(Result<(), String>),
@@ -119,6 +126,10 @@ pub struct Estado {
     pub dia: u32,
     pub mes_fecha: u32,
     pub anio_fecha: u32,
+
+    pub cuotas: u32,
+    /// Recargo total en porcentaje; vacío equivale a 0.
+    pub interes: String,
 }
 
 impl Estado {
@@ -169,6 +180,9 @@ impl Default for Estado {
 
             columna_orden: ColumnaOrden::Fecha,
             direccion_orden: DireccionOrden::Descendente,
+
+            cuotas: 1,
+            interes: String::new(),
         }
     }
 }
@@ -191,26 +205,47 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
             estado.persona = Some(persona);
         }
 
+        Message::CuotasSeleccionadas(cuotas) => {
+            estado.cuotas = cuotas;
+        }
+
+        Message::InteresCambiado(interes) => {
+            estado.interes = interes;
+        }
+
         Message::Agregar => {
-            match validar(estado) {
-                Ok(monto) => {
+            match validar(estado).and_then(|monto| Ok((monto, validar_interes(estado)?))) {
+                Ok((monto, interes)) => {
                     estado.error = None;
 
                     let categoria = estado.categoria.clone().unwrap();
                     let persona = estado.persona.clone().unwrap();
 
-                    let descripcion = estado.descripcion.clone();
+                    let descripcion = estado.descripcion.trim().to_string();
                     let fecha = estado.fecha.clone();
+                    let cuotas = estado.cuotas;
 
                     return Task::perform(
                         async move {
-                            guardar_gasto(
-                                descripcion,
-                                monto,
-                                fecha,
-                                categoria.id,
-                                persona.id,
-                            )
+                            if cuotas > 1 {
+                                guardar_compra_en_cuotas(
+                                    descripcion,
+                                    monto,
+                                    interes,
+                                    cuotas,
+                                    fecha,
+                                    categoria.id,
+                                    persona.id,
+                                )
+                            } else {
+                                guardar_gasto(
+                                    descripcion,
+                                    monto,
+                                    fecha,
+                                    categoria.id,
+                                    persona.id,
+                                )
+                            }
                         },
                         Message::GastoAgregado,
                     );
@@ -304,6 +339,19 @@ pub fn update(estado: &mut Estado, mensaje: Message) -> Task<Message> {
         Message::CancelarEliminarGasto => {
             estado.error = None;
             estado.modo_formulario = ModoFormulario::Nuevo;
+        }
+
+        Message::ConfirmarEliminarCompra => {
+            if let Some(compra_id) = estado
+                .gasto_seleccionado
+                .and_then(|id| estado.gastos.iter().find(|gasto| gasto.id == id))
+                .and_then(|gasto| gasto.compra_id)
+            {
+                return Task::perform(
+                    async move { eliminar_compra(compra_id) },
+                    Message::GastoEliminado,
+                );
+            }
         }
 
         Message::ConfirmarEliminarGasto => {
@@ -1024,6 +1072,44 @@ fn formulario(estado: &Estado) -> Element<'_, Message> {
     .spacing(16)
     .height(Length::Fill);
 
+    // Las cuotas solo se eligen al cargar: al editar se modifica una cuota a la vez.
+    if !editando {
+        let mut fila_cuotas = row![
+            selector_formulario(CUOTAS, Some(estado.cuotas), Message::CuotasSeleccionadas)
+                .width(Length::Fixed(84.0)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if estado.cuotas > 1 {
+            fila_cuotas = fila_cuotas.push(
+                container(
+                    row![
+                        text_input("0", &estado.interes)
+                            .on_input(Message::InteresCambiado)
+                            .on_submit(enviar.clone())
+                            .size(14)
+                            .padding([10, 0])
+                            .style(estilos::estilo_campo_sin_borde),
+                        text("% interés").size(13).color(estilos::TEXTO_TENUE),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([0, 10])
+                .style(estilos::estilo_caja_campo),
+            );
+        }
+
+        let mut campo = column![fila_cuotas].spacing(6);
+
+        if let Some(resumen) = resumen_cuotas(estado) {
+            campo = campo.push(text(resumen).size(12).color(estilos::TEXTO_SUAVE));
+        }
+
+        contenido = contenido.push(campo_formulario("Cuotas", campo));
+    }
+
     let recientes = categorias_recientes(estado);
 
     if !recientes.is_empty() {
@@ -1112,19 +1198,36 @@ fn confirmar_eliminacion(estado: &Estado) -> Element<'_, Message> {
         contenido = contenido.push(text(error).size(13).color(estilos::TEXTO_ERROR));
     }
 
+    let en_cuotas = gasto.is_some_and(|gasto| gasto.compra_id.is_some());
+
+    let mut botones = column![
+        boton_ancho(
+            text(if en_cuotas { "Eliminar esta cuota" } else { "Sí, eliminar" })
+                .size(14)
+                .font(estilos::negrita()),
+        )
+        .on_press(Message::ConfirmarEliminarGasto)
+        .style(estilos::estilo_boton_peligro),
+    ]
+    .spacing(8);
+
+    if en_cuotas {
+        botones = botones.push(
+            boton_ancho(text("Eliminar todas las cuotas").size(14).font(estilos::negrita()))
+                .on_press(Message::ConfirmarEliminarCompra)
+                .style(estilos::estilo_boton_peligro),
+        );
+    }
+
     contenido
         .push(Space::new().height(Length::Fill))
         .push(
-            column![
-                boton_ancho(text("Sí, eliminar").size(14).font(estilos::negrita()))
-                    .on_press(Message::ConfirmarEliminarGasto)
-                    .style(estilos::estilo_boton_peligro),
+            botones.push(
                 boton_ancho(text("Cancelar").size(14))
                     .padding(10)
                     .on_press(Message::CancelarEliminarGasto)
                     .style(estilos::estilo_boton_secundario),
-            ]
-            .spacing(8),
+            ),
         )
         .into()
 }
@@ -1190,6 +1293,33 @@ fn validar(estado: &Estado) -> Result<f64, String> {
     }
 
     Ok(monto)
+}
+
+fn validar_interes(estado: &Estado) -> Result<f64, String> {
+    if estado.cuotas <= 1 || estado.interes.trim().is_empty() {
+        return Ok(0.0);
+    }
+
+    parsear_monto(&estado.interes).map_err(|_| "El interés debe ser un porcentaje válido".to_string())
+}
+
+/// "6 cuotas de $ 20.000,00 · total $ 120.000,00", si el monto ya es válido.
+fn resumen_cuotas(estado: &Estado) -> Option<String> {
+    if estado.cuotas <= 1 {
+        return None;
+    }
+
+    let monto = parsear_monto(&estado.monto).ok().filter(|monto| *monto > 0.0)?;
+    let interes = validar_interes(estado).ok()?;
+    let total = crate::repository::total_con_interes(monto, interes);
+    let cuota = crate::repository::repartir_cuotas(total, estado.cuotas)[0];
+
+    Some(format!(
+        "{} cuotas de {} · total {}",
+        estado.cuotas,
+        formatear_monto(cuota),
+        formatear_monto(total)
+    ))
 }
 
 pub(super) fn parsear_monto(entrada: &str) -> Result<f64, String> {
@@ -1292,6 +1422,37 @@ fn guardar_gasto(
     Ok(())
 }
 
+fn guardar_compra_en_cuotas(
+    descripcion: String,
+    total: f64,
+    interes: f64,
+    cuotas: u32,
+    fecha: String,
+    categoria_id: i32,
+    persona_id: i32,
+) -> Result<(), String> {
+    let conexion = crate::database::conectar_inicializada()?;
+
+    crate::repository::agregar_gasto_en_cuotas(
+        &conexion,
+        &descripcion,
+        total,
+        interes,
+        cuotas,
+        &fecha,
+        categoria_id,
+        persona_id,
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn eliminar_compra(compra_id: i32) -> Result<(), String> {
+    let conexion = crate::database::conectar_inicializada()?;
+
+    crate::repository::eliminar_compra(&conexion, compra_id)
+        .map_err(|error| error.to_string())
+}
+
 fn eliminar_gasto(id: i32) -> Result<(), String> {
     let conexion = crate::database::conectar_inicializada()?;
 
@@ -1342,6 +1503,8 @@ fn reiniciar_formulario(estado: &mut Estado) {
 
     estado.monto.clear();
     estado.descripcion.clear();
+    estado.cuotas = 1;
+    estado.interes.clear();
 
     estado.categoria =
         estado.categorias
@@ -1469,6 +1632,28 @@ mod tests {
 
         assert!(matches!(estado.modo_formulario, ModoFormulario::Nuevo));
         assert_eq!(estado.gasto_seleccionado, None);
+    }
+
+    #[test]
+    fn resume_las_cuotas_con_interes() {
+        let mut estado = Estado { monto: "1.000".to_string(), cuotas: 4, ..Estado::default() };
+        assert_eq!(
+            super::resumen_cuotas(&estado).as_deref(),
+            Some("4 cuotas de $250 · total $1.000"),
+        );
+
+        estado.interes = "20".to_string();
+        assert_eq!(
+            super::resumen_cuotas(&estado).as_deref(),
+            Some("4 cuotas de $300 · total $1.200"),
+        );
+
+        estado.interes = "abc".to_string();
+        assert!(super::validar_interes(&estado).is_err());
+
+        estado.cuotas = 1;
+        assert_eq!(super::resumen_cuotas(&estado), None);
+        assert_eq!(super::validar_interes(&estado), Ok(0.0));
     }
 
     #[test]
