@@ -223,7 +223,8 @@ pub fn obtener_gastos_detalle(conn: &Connection) -> rusqlite::Result<Vec<GastoDe
             gastos.monto,
             gastos.fecha,
             categorias.nombre,
-            personas.nombre
+            personas.nombre,
+            gastos.compra_id
         FROM gastos
         JOIN categorias
             ON gastos.categoria_id = categorias.id
@@ -241,6 +242,7 @@ pub fn obtener_gastos_detalle(conn: &Connection) -> rusqlite::Result<Vec<GastoDe
                 fecha: row.get(3)?,
                 categoria: row.get(4)?,
                 persona: row.get(5)?,
+                compra_id: row.get(6)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -280,7 +282,8 @@ pub fn obtener_mayor_gasto_mes(
             gastos.monto,
             gastos.fecha,
             categorias.nombre,
-            personas.nombre
+            personas.nombre,
+            gastos.compra_id
         FROM gastos
         JOIN categorias
             ON gastos.categoria_id = categorias.id
@@ -303,6 +306,7 @@ pub fn obtener_mayor_gasto_mes(
             fecha: row.get(3)?,
             categoria: row.get(4)?,
             persona: row.get(5)?,
+            compra_id: row.get(6)?,
         }))
     } else {
         Ok(None)

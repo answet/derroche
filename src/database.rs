@@ -78,12 +78,47 @@ pub fn inicializar_db(conexion: &Connection) -> rusqlite::Result<()> {
             PRIMARY KEY (anio, mes)
         );
 
+        CREATE TABLE IF NOT EXISTS compras_cuotas (
+            id INTEGER PRIMARY KEY,
+            descripcion TEXT NOT NULL,
+            total REAL NOT NULL CHECK(total > 0),
+            interes REAL NOT NULL DEFAULT 0 CHECK(interes >= 0),
+            cuotas INTEGER NOT NULL CHECK(cuotas >= 2)
+        );
+
+        CREATE TABLE IF NOT EXISTS recurrentes (
+            id INTEGER PRIMARY KEY,
+            descripcion TEXT NOT NULL,
+            monto REAL NOT NULL CHECK(monto > 0),
+            dia INTEGER NOT NULL CHECK(dia BETWEEN 1 AND 31),
+            categoria_id INTEGER NOT NULL REFERENCES categorias(id),
+            persona_id INTEGER NOT NULL REFERENCES personas(id),
+            activo INTEGER NOT NULL DEFAULT 1,
+            -- Último período ya cargado u omitido.
+            ultimo_mes INTEGER NOT NULL CHECK(ultimo_mes BETWEEN 1 AND 12),
+            ultimo_anio INTEGER NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS idx_gastos_mes_anio
         ON gastos (
             CAST(substr(fecha, 4, 2) AS INTEGER),
             CAST(substr(fecha, 7, 4) AS INTEGER)
         );
         ",
+    )?;
+
+    agregar_columna_si_falta(
+        conexion,
+        "gastos",
+        "compra_id",
+        "INTEGER REFERENCES compras_cuotas(id) ON DELETE CASCADE",
+    )?;
+    agregar_columna_si_falta(conexion, "gastos", "numero_cuota", "INTEGER")?;
+    agregar_columna_si_falta(
+        conexion,
+        "gastos",
+        "recurrente_id",
+        "INTEGER REFERENCES recurrentes(id) ON DELETE SET NULL",
     )?;
 
     conexion.execute(
@@ -102,6 +137,27 @@ pub fn inicializar_db(conexion: &Connection) -> rusqlite::Result<()> {
         "INSERT OR IGNORE INTO configuracion (id, mes_default, anio_default) VALUES (1, ?1, ?2)",
         (hoy.month(), hoy.year()),
     )?;
+
+    Ok(())
+}
+
+/// Las bases creadas por versiones anteriores no tienen las columnas nuevas.
+fn agregar_columna_si_falta(
+    conexion: &Connection,
+    tabla: &str,
+    columna: &str,
+    definicion: &str,
+) -> rusqlite::Result<()> {
+    let existe = conexion
+        .prepare(&format!("PRAGMA table_info({tabla})"))?
+        .query_map([], |fila| fila.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|nombre| nombre == columna);
+
+    if !existe {
+        conexion.execute_batch(&format!("ALTER TABLE {tabla} ADD COLUMN {columna} {definicion}"))?;
+    }
 
     Ok(())
 }
@@ -129,5 +185,36 @@ mod tests {
         let configuracion = obtener_configuracion(&conexion).unwrap();
         assert_eq!(configuracion.mes_default, 3);
         assert_eq!(configuracion.anio_default, 2020);
+    }
+
+    #[test]
+    fn actualiza_bases_anteriores_sin_perder_gastos() {
+        let conexion = Connection::open_in_memory().unwrap();
+        conexion
+            .execute_batch(
+                "
+                CREATE TABLE categorias (id INTEGER PRIMARY KEY, nombre TEXT NOT NULL UNIQUE);
+                CREATE TABLE personas (id INTEGER PRIMARY KEY, nombre TEXT NOT NULL UNIQUE);
+                CREATE TABLE gastos (
+                    id INTEGER PRIMARY KEY,
+                    descripcion TEXT NOT NULL,
+                    monto REAL NOT NULL CHECK(monto > 0),
+                    fecha TEXT NOT NULL,
+                    categoria_id INTEGER NOT NULL,
+                    persona_id INTEGER NOT NULL
+                );
+                INSERT INTO categorias VALUES (1, 'Sin Categoria');
+                INSERT INTO personas VALUES (1, 'General');
+                INSERT INTO gastos VALUES (1, 'Pan', 10.0, '01-01-2026', 1, 1);
+                ",
+            )
+            .unwrap();
+
+        inicializar_db(&conexion).unwrap();
+        inicializar_db(&conexion).unwrap();
+
+        let gastos = crate::repository::obtener_gastos_detalle(&conexion).unwrap();
+        assert_eq!(gastos.len(), 1);
+        assert_eq!(gastos[0].compra_id, None);
     }
 }

@@ -1372,6 +1372,7 @@ mod tests {
             fecha: fecha.to_string(),
             categoria: "Supermercado".to_string(),
             persona: persona.to_string(),
+            compra_id: None,
         }
     }
 

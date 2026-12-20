@@ -32,6 +32,8 @@ pub struct GastoDetalle {
     pub fecha: String,
     pub categoria: String,
     pub persona: String,
+    /// Compra en cuotas a la que pertenece, si la hay.
+    pub compra_id: Option<i32>,
 }
 
 #[derive(Debug, Clone)]
@@ -65,4 +67,29 @@ pub struct GastoPorPersona {
 pub struct Configuracion {
     pub mes_default: u32,
     pub anio_default: i32,
+}
+
+/// Gasto que se repite todos los meses el mismo día.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recurrente {
+    pub id: i32,
+    pub descripcion: String,
+    pub monto: f64,
+    pub dia: u32,
+    pub categoria_id: i32,
+    pub categoria: String,
+    pub persona_id: i32,
+    pub persona: String,
+    pub activo: bool,
+    /// Último período ya cargado u omitido.
+    pub ultimo_mes: u32,
+    pub ultimo_anio: i32,
+}
+
+/// Un recurrente que todavía no se cargó en un período.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecurrentePendiente {
+    pub recurrente: Recurrente,
+    pub mes: u32,
+    pub anio: i32,
 }
